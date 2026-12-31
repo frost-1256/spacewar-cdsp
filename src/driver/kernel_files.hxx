@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Read-only NTFS FileStore rooted at \??\C:\ProgramData\spacewar-cdsp.
+// Read-only NTFS FileStore rooted at \SystemRoot\System32\drivers\Firmware\EpiCdsp (legacy fallback: \??\C:\ProgramData\spacewar-cdsp).
 // Every relative path is opened with OBJ_DONT_REPARSE so no symlink/junction can escape the folder.
 // PASSIVE_LEVEL only.
 #pragma once

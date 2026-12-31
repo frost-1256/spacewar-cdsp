@@ -11,7 +11,8 @@
 //     reserving slots 0..12 for per-session cdsp_default_listener reverse tunnels (apps_std + apps_mem)
 //     and slots 13..63 for concurrent user IOCTL_EPICDSP_INVOKE calls.
 //   - Supports both signed PD (fastrpc_shell_3) and unsigned PD (fastrpc_shell_unsigned_3 +
-//     FASTRPC_MODE_UNSIGNED_MODULE = 0x08) loaded at runtime from C:\ProgramData\spacewar-cdsp\.
+//     FASTRPC_MODE_UNSIGNED_MODULE = 0x08) loaded at runtime from
+//     \SystemRoot\System32\drivers\Firmware\EpiCdsp (legacy fallback: C:\ProgramData\spacewar-cdsp\).
 //   - Cleanly sends INIT_RELEASE, unmaps all apps_mem & MMAP allocations, and releases the CB in EvtFileCleanup.
 //   - Pure integer kernel code (0 floating-point instructions).
 #include <ntifs.h>
@@ -37,7 +38,10 @@ namespace cvcm = epi::cdsp::vcm;
 
 constexpr ULONG kTag = 'dCpE';
 #ifndef EPICDSP_FOLDER
-#define EPICDSP_FOLDER L"\\??\\C:\\ProgramData\\spacewar-cdsp"
+#define EPICDSP_FOLDER L"\\SystemRoot\\System32\\drivers\\Firmware\\EpiCdsp"
+#endif
+#ifndef EPICDSP_LEGACY_FOLDER
+#define EPICDSP_LEGACY_FOLDER L"\\??\\C:\\ProgramData\\spacewar-cdsp"
 #endif
 
 constexpr uint32_t kListenerCallBlock = 0x420000u;  // 4.125 MiB metadata + bounce for next2 (supports large .so reads)
@@ -760,9 +764,29 @@ void Session::ListenerMain() {
     }
 }
 
+NTSTATUS OpenFirmwareFolder(epi::cdsp::driver::KernelFiles& files, const char** openedNote) {
+    NTSTATUS st = files.OpenRoot(EPICDSP_FOLDER);
+    if (NT_SUCCESS(st)) {
+        if (openedNote) *openedNote = "opened \\SystemRoot\\System32\\drivers\\Firmware\\EpiCdsp";
+        return st;
+    }
+    if (st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND) {
+        const NTSTATUS legacy = files.OpenRoot(EPICDSP_LEGACY_FOLDER);
+        if (NT_SUCCESS(legacy)) {
+            if (openedNote) *openedNote = "opened legacy C:\\ProgramData\\spacewar-cdsp";
+            return legacy;
+        }
+        if (legacy != STATUS_OBJECT_NAME_NOT_FOUND && legacy != STATUS_OBJECT_PATH_NOT_FOUND) {
+            return legacy;
+        }
+    }
+    return st;
+}
+
 NTSTATUS StartSessionListener(Session* s) {
-    if (NT_SUCCESS(s->files.OpenRoot(EPICDSP_FOLDER))) {
-        s->owner->Note("files", "opened C:\\ProgramData\\spacewar-cdsp");
+    const char* folderNote = nullptr;
+    if (NT_SUCCESS(OpenFirmwareFolder(s->files, &folderNote))) {
+        s->owner->Note("files", folderNote);
     }
     s->appsMem.Init(s);
     s->appsServer.Init(&s->files, &s->appsMem, s->owner);
@@ -1069,15 +1093,17 @@ NTSTATUS HandleInitCreate(Engine* eng, FileContext* fctx, WDFREQUEST request, si
         return STATUS_NOT_SUPPORTED;
     }
 
-    st = s->files.OpenRoot(EPICDSP_FOLDER);
+    const char* folderNote = nullptr;
+    st = OpenFirmwareFolder(s->files, &folderNote);
     if (!NT_SUCCESS(st)) {
         CleanupSession(s);
         s->~Session();
         ExFreePoolWithTag(s, kTag);
         KeReleaseGuardedMutex(&fctx->Lock);
-        eng->Note("create", "C:\\ProgramData\\spacewar-cdsp missing", static_cast<int32_t>(st));
+        eng->Note("create", "missing EpiCdsp and legacy C:\\ProgramData\\spacewar-cdsp", static_cast<int32_t>(st));
         return st;
     }
+    eng->Note("files", folderNote);
 
     const bool isUnsigned = (in.Flags & EPICDSP_CREATE_UNSIGNED) != 0;
     char shellName[64] = {};

@@ -183,8 +183,9 @@ int CmdLoad(uint32_t seconds) {
     KmtApi kmt;
     if (!kmt.Load()) return 2;
 
-    HMODULE hRpc = LoadLibraryW(L"C:\\ProgramData\\spacewar-cdsp\\libcdsprpc.dll");
-    if (!hRpc) hRpc = LoadLibraryW(L"libcdsprpc.dll");
+    HMODULE hRpc = LoadLibraryW(L"libcdsprpc.dll");
+    if (!hRpc) hRpc = LoadLibraryW(L"C:\\Program Files\\EpiCdsp\\libcdsprpc.dll");
+    if (!hRpc) hRpc = LoadLibraryW(L"C:\\ProgramData\\spacewar-cdsp\\libcdsprpc.dll");
     if (!hRpc) {
         fprintf(stderr, "error: cannot load libcdsprpc.dll\n");
         return 2;
