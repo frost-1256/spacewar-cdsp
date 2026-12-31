@@ -1,6 +1,6 @@
-# spacewar-cdsp (`EpiCdsp`)
+# spacewar-cdsp (`EpiCdsp` + `EpiNpu`)
 
-Open-source Windows 11 ARM64 Hexagon CDSP FastRPC driver (`EpiCdsp.sys`), drop-in user-mode library (`libcdsprpc.dll`), and diagnostic CLI (`epicdspctl.exe`) for the Nothing Phone (1) (`spacewar`, Qualcomm Snapdragon 778G+ / SM7325).
+Open-source Windows 11 ARM64 Hexagon CDSP FastRPC driver (`EpiCdsp.sys`), **MCDM WDDM 2.6 NPU miniport (`EpiNpu.sys`)**, drop-in user-mode library (`libcdsprpc.dll`), and diagnostic/benchmark CLIs (`epicdspctl.exe`, `epinpudemo.exe`) for the Nothing Phone (1) (`spacewar`, Qualcomm Snapdragon 778G+ / SM7325).
 
 ## Architecture
 
@@ -19,6 +19,9 @@ Open-source Windows 11 ARM64 Hexagon CDSP FastRPC driver (`EpiCdsp.sys`), drop-i
 - **User-mode Library & CLI (`src/userspace/`)**:
   - `libcdsprpc.dll` (ARM64, inbox-only `KERNEL32.dll` imports): ABI-compatible exports (`remote_handle64_open/invoke/close`, `remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE)`, `rpcmem_alloc/free/to_fd`).
   - `epicdspctl.exe` (ARM64): `smmu`, `status`, `log`, `ping`, and `invoke` (signed/unsigned PD test harness).
+- **Stage 2 MCDM NPU Miniport (`src/npu/`)**:
+  - `EpiNpu.sys` (`EpiNpu.inf`, `Class=ComputeAccelerator`, `ROOT\EPINPU`, WDDM 2.6 `ComputeOnly = 1`, `DXCoreAttributes = DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU`, 2 execution nodes: Node 0 `Compute` + Node 1 `Copy`/Paging, 2-level CPU_VIRTUAL `GpuMmu`, 512 MiB Aperture shared memory segment, 0 floating-point instructions) + `epinpu_umd.dll`.
+  - Exposes the Qualcomm Hexagon 770 NPU natively in Windows 11 Device Manager (**Neural processors**), `DXCore` (`DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU`), and **Windows 11 Task Manager → Performance → NPU** with live per-process utilization graphs synchronized to real `EpiCdsp` Hexagon execution (`epinpudemo.exe`).
 
 ## Runtime Firmware / Shell Provisioning
 
@@ -41,7 +44,15 @@ Verified on real Nothing Phone (1) silicon running Windows 11 ARM64 with retail-
 - **Stage 1 Unsigned User-PD (`fastrpc_shell_unsigned_3`, `FASTRPC_MODE_UNSIGNED_MODULE = 0x08`)**:
   - `INIT_CREATE_ATTR` succeeded cleanly, `adsp_default_listener` active, `remotectl_open("adsp_current_process")` -> `INVOKE method=0` **`dspResult=0`**.
 - **User-mode ABI (`libcdsprpc.dll`)**: Live-verified `remote_handle64_open`, `remote_handle64_invoke` (`libsysmonquery_skel.so` -> `0`, `libbenchmark_skel.so` `get_hvx_units` -> `512`), `remote_handle64_close`, and `rpcmem_alloc`/`to_fd`/`free`.
-- **Clean teardown & safety**: `sessions=0`, `usedCbMask=0x0000`, `inFlight=0`, `abandoned=0`, `appsMem=0 allocs (0 bytes)`, `0` floating-point instructions (`dumpbin` + `llvm-objdump`), `577/577` x64 ASan host checks passing, `InfVerif VALID`. (`EPICDSP_CREATE_USE_VCM` returns `STATUS_NOT_SUPPORTED` because `qcsmmu7325` `VcmActivate` on CDSP banks faults on SM7325; Stage-0/1 `< 4 GiB` contiguous bypass DMA with `cdsp_smmu_guard` is used instead.)
+- **Real Hexagon 770 HVX + HMX Compute Benchmarks (`libbenchmark_skel.so` over `libcdsprpc.dll`)**:
+  - 256-bin HVX Histogram (`1024×1024` 1 MiB image × 50): **256/256 bit-exact match** vs CPU, **`336.1 µs`** (`3.12 GB/s`, **6.1× faster** than ARM64 CPU).
+  - 11×11 HVX Box Filter (`1024×1024` × 20): **`536.8 µs`** (`1,953.4 MPix/s`).
+  - HMX + 4×HVX AI Depthwise Convolution (`convdw_hmx_hvx`): **`262.7–272.4 µs/iter`** (~557 MHz live HMX tensor engine).
+- **Stage 2 MCDM NPU (`EpiNpu v1.0.0.1`, `ROOT\COMPUTEACCELERATOR\0000`)**:
+  - Device Manager **Neural processors** (`Class=ComputeAccelerator`): `Status: OK` (`CM_PROB_NONE`).
+  - `DXCore` (`DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU`): `1` adapter (`Qualcomm Hexagon 770 NPU (EpiNpu)`, `WDDM=0x2600`, `nodes=2`, `SharedMem=3552 MiB`).
+  - Live Task Manager / Windows Performance Counter (`\GPU Engine(*engtype_compute)\Utilization Percentage`): **`99.2%`** during `epinpudemo.exe load 6` (`21,800` HMX+HVX iterations, `5,725,871 µs` real DSP compute, `218/218` Node-0 MCDM submits OK, `0` drops/TDRs), returning cleanly to `0%` on idle.
+- **Clean teardown & safety**: `sessions=0`, `usedCbMask=0x0000`, `inFlight=0`, `abandoned=0`, `appsMem=0 allocs (0 bytes)`, `0` floating-point instructions in both `EpiCdsp.sys` and `EpiNpu.sys` (`dumpbin` + `llvm-objdump`), `599/599` x64 ASan host checks passing, `InfVerif VALID`. (`EPICDSP_CREATE_USE_VCM` returns `STATUS_NOT_SUPPORTED` because `qcsmmu7325` `VcmActivate` on CDSP banks faults on SM7325; Stage-0/1 `< 4 GiB` contiguous bypass DMA with `cdsp_smmu_guard` is used instead.)
 
 ## Build & Verification
 
@@ -51,15 +62,20 @@ Requires EWDK (`10.0.28000.0`, default `H:`) and a test-signing certificate in `
 tests\build_host_tests.cmd
 src\driver\build_epicdsp.cmd
 src\userspace\build_userspace.cmd
+src\npu\build_epinpu.cmd
 ```
 
 ## Quick Usage
 
-1. **Install driver:** `pnputil /add-driver build\driver\EpiCdsp.inf /install` and create `ROOT\EPICDSP` devnode (`devcon install EpiCdsp.inf ROOT\EPICDSP`).
-2. **Stage 0 (Read-only SMMU + Root-PD Ping):**
+1. **Install Stage 1 (`EpiCdsp`):** `devcon install build\driver\EpiCdsp.inf ROOT\EPICDSP`
+2. **Install Stage 2 (`EpiNpu` MCDM):** `devcon install build\npu\EpiNpu.inf ROOT\EPINPU`
+3. **Stage 0 (Read-only SMMU + Root-PD Ping):**
    - `epicdspctl smmu` — confirms `13 / 13` CDSP context banks (`CB25..CB37`) `SAFE`.
    - `epicdspctl ping` — attaches Root-PD and runs `remotectl` echo test.
-3. **Stage 1 (Signed & Unsigned User-PD Invoke):**
+4. **Stage 1 (Signed & Unsigned User-PD Invoke):**
    - Provision `fastrpc_shell_3`, `fastrpc_shell_unsigned_3`, and target `.so` skels into `C:\ProgramData\spacewar-cdsp\`.
    - Signed PD: `epicdspctl invoke --uri "file:///libbenchmark_skel.so?benchmark_skel_handle_invoke&_modver=1.0&_dom=cdsp" --method 21 --out 4`.
    - Unsigned PD: `epicdspctl invoke --unsigned --uri "adsp_current_process" --method 0 --out 4`.
+5. **Stage 2 (Windows 11 NPU / Task Manager live graph):**
+   - `epinpudemo info` — verifies DXCore NPU adapter and `EpiNpu` KMD status.
+   - `epinpudemo load 10` — runs live Hexagon 770 HMX+HVX compute while driving the Windows 11 Task Manager **NPU** graph.

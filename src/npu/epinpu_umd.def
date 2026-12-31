@@ -1,0 +1,4 @@
+LIBRARY epinpu_umd
+EXPORTS
+    OpenAdapter10_2
+    OpenAdapter12

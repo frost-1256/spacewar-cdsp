@@ -1,0 +1,70 @@
+; SPDX-License-Identifier: MIT
+; EpiNpu.inf — Open-source MCDM (ComputeOnly / WDDM 2.6) NPU miniport for Nothing Phone (1) SM7325
+;
+; Exposes the Qualcomm Hexagon 770 NPU (backed by EpiCdsp FastRPC) natively under:
+;   - Device Manager: "Neural processors" (Class = ComputeAccelerator)
+;   - Windows 11 Task Manager: "NPU" performance tab via DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU
+;
+; Installs on ROOT\EPINPU (zero DSDT edits, zero conflict with ACPI\AKAT0001 GPU or ROOT\EPICDSP).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = ComputeAccelerator
+ClassGuid   = {f01a9d53-3ff6-48d2-9f97-c8a7004be10c}
+Provider    = %ProviderName%
+DriverVer   = 12/31/2026,1.0.0.1
+CatalogFile = epinpu.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiNpu.sys = 1
+epinpu_umd.dll = 1
+
+[DestinationDirs]
+EpiNpu.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiNpu, NTarm64.10.0...22000
+
+[EpiNpu.NTarm64.10.0...22000]
+%DeviceDesc% = EpiNpu_Inst, ROOT\EPINPU
+
+[EpiNpu_Inst.NT]
+CopyFiles = EpiNpu.CopyFiles
+AddReg    = EpiNpu_Inst.AddReg
+
+[EpiNpu_Inst.NT.HW]
+AddReg = EpiNpu_Inst.HW.AddReg
+
+[EpiNpu.CopyFiles]
+EpiNpu.sys
+epinpu_umd.dll
+
+; Register UMD name (required by dxgkrnl for WDDM 2.x adapters) and DXCore NPU hardware attribute
+; ({D46140C4-ADD7-451B-9E56-06FE8C3B58ED} = DXCORE_HARDWARE_TYPE_ATTRIBUTE_NPU).
+[EpiNpu_Inst.AddReg]
+HKR,,UserModeDriverName,%REG_MULTI_SZ%,%13%\epinpu_umd.dll,%13%\epinpu_umd.dll,%13%\epinpu_umd.dll,%13%\epinpu_umd.dll
+HKR,,DXCoreAttributes,%REG_MULTI_SZ%,"{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+
+[EpiNpu_Inst.HW.AddReg]
+HKR,,DXCoreAttributes,%REG_MULTI_SZ%,"{D46140C4-ADD7-451B-9E56-06FE8C3B58ED}"
+
+[EpiNpu_Inst.NT.Services]
+AddService = EpiNpu, 0x00000002, EpiNpu_Service_Inst
+
+[EpiNpu_Service_Inst]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 0       ; SERVICE_ERROR_IGNORE
+ServiceBinary = %13%\EpiNpu.sys
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) Hexagon 770 NPU Driver Disk"
+DeviceDesc   = "Qualcomm Hexagon 770 NPU (EpiNpu)"
+ServiceName  = "Nothing Phone (1) Hexagon 770 NPU MCDM Miniport (EpiNpu)"
+REG_MULTI_SZ = 0x00010000

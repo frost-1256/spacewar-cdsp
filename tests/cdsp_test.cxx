@@ -26,6 +26,7 @@
 #include "../src/rpc/frpc_wire.hxx"
 #include "../src/rpc/sandbox.hxx"
 #include "../src/rpc/text.hxx"
+#include "../src/npu/epinpu_core.hxx"
 
 namespace {
 
@@ -840,6 +841,77 @@ void TestSandboxAndAppsServer() {
     CHECK(!strcmp(line.Text(), "cb=25 sid=0x1181 n=13"));
 }
 
+// =================================================================================================================
+// 6. EpiNpu MCDM JobTracker & command packet tests
+// =================================================================================================================
+
+void TestEpiNpuCore() {
+    using namespace epi::npu;
+
+    // Timeout clamping
+    CHECK(ClampTimeoutMs(0u) == 250u);
+    CHECK(ClampTimeoutMs(50u) == 50u);
+    CHECK(ClampTimeoutMs(5000u) == kMaxJobTimeoutMs);
+
+    // Command packet parsing
+    EPINPU_CMD_PACKET pkt = {};
+    pkt.Magic = EPINPU_CMD_MAGIC;
+    pkt.Op = EPINPU_CMD_WAIT_TOKEN;
+    pkt.JobToken = 0x123456789ABCDEF0ull;
+    pkt.TimeoutMs = 9999u;
+    JobDesc parsed = {};
+    ParseCommandPacket(&pkt, sizeof(pkt), parsed);
+    CHECK(parsed.op == EPINPU_CMD_WAIT_TOKEN && parsed.token == 0x123456789ABCDEF0ull && parsed.timeoutMs == kMaxJobTimeoutMs);
+
+    // Bad magic ignored safely
+    pkt.Magic = 0xDEADBEEFu;
+    ParseCommandPacket(&pkt, sizeof(pkt), parsed);
+    CHECK(parsed.op == EPINPU_CMD_NOP && parsed.token == 0ull);
+
+    // Enqueue / Dequeue / Early completion token matching / Preemption
+    JobTracker jt;
+    jt.Reset();
+    JobDesc j1 = {};
+    j1.node = kNodeCompute;
+    j1.fence = 10u;
+    j1.op = EPINPU_CMD_WAIT_TOKEN;
+    j1.token = 42ull;
+    j1.timeoutMs = 200u;
+    CHECK(jt.Enqueue(j1));
+    CHECK(jt.PendingCount() == 1u);
+
+    // Early signal before worker starts job 42
+    CHECK(jt.SignalToken(42ull));
+    JobDesc out = {};
+    CHECK(jt.Dequeue(out) && out.fence == 10u && out.token == 42ull);
+    CHECK(jt.BeginActiveToken(out.token));  // Must be immediately completed!
+    jt.EndActiveToken();
+    jt.SetLastDoneFence(kNodeCompute, 10u);
+    CHECK(jt.LastDoneFence(kNodeCompute) == 10u);
+
+    // Active signal while running
+    CHECK(!jt.BeginActiveToken(99ull));
+    CHECK(!jt.IsActiveCompleted());
+    CHECK(jt.SignalToken(99ull));
+    CHECK(jt.IsActiveCompleted());
+    jt.EndActiveToken();
+
+    // Node preemption drops queued unstarted jobs on node 0 while preserving node 1
+    JobDesc n0 = {}, n1 = {};
+    n0.node = kNodeCompute;
+    n0.fence = 11u;
+    n1.node = kNodeCopy;
+    n1.fence = 21u;
+    CHECK(jt.Enqueue(n0));
+    CHECK(jt.Enqueue(n1));
+    CHECK(jt.PreemptNode(kNodeCompute, 12u) == 1u);
+    uint32_t pf = 0;
+    CHECK(jt.TakePreempt(kNodeCompute, pf) && pf == 12u);
+    CHECK(!jt.TakePreempt(kNodeCompute, pf));
+    CHECK(jt.Dequeue(out) && out.node == kNodeCopy && out.fence == 21u);
+    CHECK(!jt.Dequeue(out));
+}
+
 }  // namespace
 
 int main() {
@@ -848,6 +920,7 @@ int main() {
     TestFrpcMux();
     TestAppsMem();
     TestSandboxAndAppsServer();
+    TestEpiNpuCore();
     std::printf("cdsp_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

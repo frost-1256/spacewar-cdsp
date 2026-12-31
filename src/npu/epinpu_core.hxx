@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MIT
+// Pure integer C++17 core for EpiNpu.sys (MCDM WDDM 2.6 Hexagon 770 NPU miniport):
+//   - Bounded Node-0/Node-1 submission queue
+//   - Out-of-order early-completion token ring (handles EPINPU_ESCAPE_COMPLETE_JOB arriving
+//     either before or while the Node-0 worker processes the matching DMA submission)
+//   - Strict timeout clamping so a crashed user process can never trigger a WDDM TDR
+//
+// Zero WDK dependencies, zero allocation, zero floating point, 100% host-testable under ASan.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "epinpu_escape.h"
+
+namespace epi::npu {
+
+constexpr uint32_t kNodes = 2u;              // 0 = Compute (Hexagon HVX/HMX), 1 = Copy/Paging
+constexpr uint32_t kNodeCompute = 0u;
+constexpr uint32_t kNodeCopy = 1u;
+constexpr uint32_t kMaxQueueDepth = 64u;
+constexpr uint32_t kCompletedRingSize = 64u;
+constexpr uint32_t kMaxJobTimeoutMs = 1000u; // Hard cap well below Windows 2s TDR timeout
+
+struct JobDesc {
+    bool valid = false;
+    bool paging = false;
+    uint32_t node = 0;
+    uint32_t fence = 0;
+    uint32_t op = EPINPU_CMD_NOP;
+    uint64_t token = 0;
+    uint32_t timeoutMs = 0;
+};
+
+inline uint32_t ClampTimeoutMs(uint32_t rawMs) {
+    if (rawMs == 0u) return 250u;
+    return rawMs > kMaxJobTimeoutMs ? kMaxJobTimeoutMs : rawMs;
+}
+
+inline void ParseCommandPacket(const void* data, uint32_t size, JobDesc& out) {
+    out.op = EPINPU_CMD_NOP;
+    out.token = 0;
+    out.timeoutMs = 0;
+    if (!data || size < sizeof(EPINPU_CMD_PACKET)) return;
+    EPINPU_CMD_PACKET pkt = {};
+    memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.Magic != EPINPU_CMD_MAGIC) return;
+    if (pkt.Op == EPINPU_CMD_WAIT_TOKEN && pkt.JobToken != 0ull) {
+        out.op = EPINPU_CMD_WAIT_TOKEN;
+        out.token = pkt.JobToken;
+        out.timeoutMs = ClampTimeoutMs(pkt.TimeoutMs);
+    }
+}
+
+class JobTracker {
+public:
+    void Reset() {
+        m_head = 0;
+        m_tail = 0;
+        m_count = 0;
+        m_activeToken = 0;
+        m_activeCompleted = false;
+        m_earlyHead = 0;
+        for (JobDesc& j : m_queue) j = JobDesc{};
+        for (uint64_t& t : m_earlyTokens) t = 0;
+        for (uint32_t i = 0; i < kNodes; ++i) {
+            m_preemptPending[i] = false;
+            m_preemptFence[i] = 0;
+            m_lastDoneFence[i] = 0;
+        }
+    }
+
+    bool Enqueue(const JobDesc& job) {
+        if (job.node >= kNodes || m_count >= kMaxQueueDepth) return false;
+        m_queue[m_tail] = job;
+        m_queue[m_tail].valid = true;
+        m_tail = (m_tail + 1u) % kMaxQueueDepth;
+        ++m_count;
+        return true;
+    }
+
+    bool Dequeue(JobDesc& out) {
+        while (m_count > 0u) {
+            JobDesc j = m_queue[m_head];
+            m_queue[m_head] = JobDesc{};
+            m_head = (m_head + 1u) % kMaxQueueDepth;
+            --m_count;
+            if (j.valid) {
+                out = j;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Marks the currently running token; returns true immediately if already completed early.
+    bool BeginActiveToken(uint64_t token) {
+        m_activeToken = token;
+        m_activeCompleted = false;
+        if (!token) return true;
+        for (uint64_t& slot : m_earlyTokens) {
+            if (slot == token) {
+                slot = 0;
+                m_activeCompleted = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void EndActiveToken() {
+        m_activeToken = 0;
+        m_activeCompleted = false;
+    }
+
+    bool IsActiveCompleted() const { return m_activeCompleted; }
+
+    // Called from EPINPU_ESCAPE_COMPLETE_JOB. Returns true if it matched the active job or was recorded.
+    bool SignalToken(uint64_t token) {
+        if (!token) return false;
+        if (m_activeToken == token) {
+            m_activeCompleted = true;
+            return true;
+        }
+        // Check if queued or arriving slightly before worker dequeues it; record in early ring.
+        bool queued = false;
+        for (uint32_t i = 0; i < m_count; ++i) {
+            const uint32_t idx = (m_head + i) % kMaxQueueDepth;
+            if (m_queue[idx].valid && m_queue[idx].token == token) {
+                queued = true;
+                break;
+            }
+        }
+        m_earlyTokens[m_earlyHead] = token;
+        m_earlyHead = (m_earlyHead + 1u) % kCompletedRingSize;
+        return queued || true;
+    }
+
+    // Drops unstarted jobs on `node` and records preemption fence.
+    uint32_t PreemptNode(uint32_t node, uint32_t fence) {
+        if (node >= kNodes) return 0;
+        uint32_t dropped = 0;
+        for (uint32_t i = 0; i < m_count; ++i) {
+            const uint32_t idx = (m_head + i) % kMaxQueueDepth;
+            if (m_queue[idx].valid && m_queue[idx].node == node) {
+                m_queue[idx].valid = false;
+                ++dropped;
+            }
+        }
+        m_preemptPending[node] = true;
+        m_preemptFence[node] = fence;
+        return dropped;
+    }
+
+    bool TakePreempt(uint32_t node, uint32_t& outFence) {
+        if (node >= kNodes || !m_preemptPending[node]) return false;
+        m_preemptPending[node] = false;
+        outFence = m_preemptFence[node];
+        return true;
+    }
+
+    void SetLastDoneFence(uint32_t node, uint32_t fence) {
+        if (node < kNodes) m_lastDoneFence[node] = fence;
+    }
+
+    uint32_t LastDoneFence(uint32_t node) const { return node < kNodes ? m_lastDoneFence[node] : 0u; }
+    uint32_t PendingCount() const { return m_count; }
+
+private:
+    JobDesc m_queue[kMaxQueueDepth] = {};
+    uint32_t m_head = 0;
+    uint32_t m_tail = 0;
+    uint32_t m_count = 0;
+    uint64_t m_activeToken = 0;
+    bool m_activeCompleted = false;
+    uint64_t m_earlyTokens[kCompletedRingSize] = {};
+    uint32_t m_earlyHead = 0;
+    bool m_preemptPending[kNodes] = {};
+    uint32_t m_preemptFence[kNodes] = {};
+    uint32_t m_lastDoneFence[kNodes] = {};
+};
+
+}  // namespace epi::npu
