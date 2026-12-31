@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "../src/common/autoguard.hxx"
 #include "../src/rpc/apps_mem.hxx"
 #include "../src/rpc/apps_std.hxx"
 #include "../src/rpc/cdsp_smmu_guard.hxx"
@@ -912,6 +913,44 @@ void TestEpiNpuCore() {
     CHECK(!jt.Dequeue(out));
 }
 
+// =================================================================================================================
+// 7. AutoGuard opt-in policy tests (default OFF, opt-in ON for new-SoC bring-up)
+// =================================================================================================================
+
+void TestAutoGuard() {
+    using namespace epi::cdsp;
+
+    uint32_t readCalls = 0u;
+    uint32_t guardRegVal = 1u;
+    auto readGuard = [&]() -> uint32_t {
+        ++readCalls;
+        return guardRegVal;
+    };
+
+    // AutoConnect = 0: always Skip, never reads AutoGuard regardless of EnableAutoGuard.
+    CHECK(DecideAutoStart(false, false, readGuard) == AutoStartAction::Skip);
+    CHECK(DecideAutoStart(false, true, readGuard) == AutoStartAction::Skip);
+    CHECK(readCalls == 0u);
+
+    // Default OFF (AutoConnect = 1, EnableAutoGuard = 0): ignores stale AutoGuard = 1, never reads or arms.
+    guardRegVal = 1u;
+    CHECK(DecideAutoStart(true, false, readGuard) == AutoStartAction::StartUnguarded);
+    CHECK(readCalls == 0u);
+    CHECK(!ShouldWriteAutoGuard(true, false));
+    CHECK(!ShouldWriteAutoGuard(false, false));
+
+    // Opt-in ON (AutoConnect = 1, EnableAutoGuard = 1): preserves exact existing AutoGuard behavior.
+    guardRegVal = 0u;
+    CHECK(DecideAutoStart(true, true, readGuard) == AutoStartAction::StartGuarded);
+    CHECK(readCalls == 1u);
+    CHECK(ShouldWriteAutoGuard(true, true));
+    CHECK(!ShouldWriteAutoGuard(false, true));
+
+    guardRegVal = 1u;
+    CHECK(DecideAutoStart(true, true, readGuard) == AutoStartAction::BlockedByGuard);
+    CHECK(readCalls == 2u);
+}
+
 }  // namespace
 
 int main() {
@@ -921,6 +960,7 @@ int main() {
     TestAppsMem();
     TestSandboxAndAppsServer();
     TestEpiNpuCore();
+    TestAutoGuard();
     std::printf("cdsp_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
 }

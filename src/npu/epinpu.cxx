@@ -29,18 +29,18 @@ extern "C" {
 namespace {
 
 constexpr ULONG kTag = 'pNpE';
-constexpr ULONGLONG kApertureBase = 0x10000000ULL;
-constexpr SIZE_T kApertureSize = 512ULL << 20;  // 512 MiB shared NPU memory
+constexpr ULONGLONG kApertureBase = epi::cdsp::kActiveNpuSocProfile.apertureBase;
+constexpr SIZE_T kApertureSize = static_cast<SIZE_T>(epi::cdsp::kActiveNpuSocProfile.apertureSize);  // 512 MiB shared NPU memory
 constexpr UINT kDmaBufSize = 64u * 1024u;
 constexpr UINT kPagingBufSize = 64u * 1024u;
 constexpr UINT kAllocListSize = 64u;
 constexpr UINT kPatchListSize = 64u;
 
 // 2-level 32-bit GpuMmu page tables (10 + 10 + 12 = 32 bits, 4 KiB per table)
-constexpr UINT kPtLevels = 2u;
-constexpr UINT kPtIndexBits = 10u;
-constexpr UINT kPtEntries = 1024u;
-constexpr SIZE_T kPtBytes = 4096u;
+constexpr UINT kPtLevels = epi::cdsp::kActiveNpuSocProfile.ptLevels;
+constexpr UINT kPtIndexBits = epi::cdsp::kActiveNpuSocProfile.ptIndexBits;
+constexpr UINT kPtEntries = epi::cdsp::kActiveNpuSocProfile.ptEntries;
+constexpr SIZE_T kPtBytes = epi::cdsp::kActiveNpuSocProfile.ptBytes;
 
 constexpr ULONG kDmaInfoMagic = 0x444E5045u;   // 'EPND'
 constexpr ULONG kDevMagic = 0x564E5045u;       // 'EPNV'
@@ -485,9 +485,9 @@ NTSTATUS APIENTRY NpuQueryAdapterInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXG
         if (!p->pOutputData || p->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATACAPS)) return STATUS_BUFFER_TOO_SMALL;
         auto* pc = static_cast<DXGK_ADAPTER_PERFDATACAPS*>(p->pOutputData);
         RtlZeroMemory(pc, sizeof(*pc));
-        pc->MaxMemoryBandwidth = 51200000000ULL;
-        pc->TemperatureMax = 1050;
-        pc->TemperatureWarning = 950;
+        pc->MaxMemoryBandwidth = epi::cdsp::kActiveNpuSocProfile.maxMemoryBandwidth;
+        pc->TemperatureMax = epi::cdsp::kActiveNpuSocProfile.temperatureMax;
+        pc->TemperatureWarning = epi::cdsp::kActiveNpuSocProfile.temperatureWarning;
         return STATUS_SUCCESS;
     }
 
@@ -496,9 +496,9 @@ NTSTATUS APIENTRY NpuQueryAdapterInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXG
         auto* pd = static_cast<DXGK_ADAPTER_PERFDATA*>(p->pOutputData);
         RtlZeroMemory(pd, sizeof(*pd));
         const bool busy = a && (InterlockedCompareExchange(&a->ActiveJobs, 0, 0) > 0);
-        pd->MemoryFrequency = 3200000000ULL;
-        pd->MaxMemoryFrequency = 3200000000ULL;
-        pd->MemoryBandwidth = busy ? 12000000000ULL : 0ULL;
+        pd->MemoryFrequency = epi::cdsp::kActiveNpuSocProfile.memoryFrequency;
+        pd->MaxMemoryFrequency = epi::cdsp::kActiveNpuSocProfile.memoryFrequency;
+        pd->MemoryBandwidth = busy ? epi::cdsp::kActiveNpuSocProfile.busyMemoryBandwidth : 0ULL;
         return STATUS_SUCCESS;
     }
 
@@ -506,8 +506,8 @@ NTSTATUS APIENTRY NpuQueryAdapterInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXG
         if (!p->pOutputData || p->OutputDataSize < sizeof(DXGK_GPUVERSION)) return STATUS_BUFFER_TOO_SMALL;
         auto* g = static_cast<DXGK_GPUVERSION*>(p->pOutputData);
         RtlZeroMemory(g, sizeof(*g));
-        (void)RtlStringCbCopyW(g->BiosVersion, sizeof(g->BiosVersion), L"CDSP.HT.2.5");
-        (void)RtlStringCbCopyW(g->GpuArchitecture, sizeof(g->GpuArchitecture), L"Hexagon 770 (SM7325)");
+        (void)RtlStringCbCopyW(g->BiosVersion, sizeof(g->BiosVersion), epi::cdsp::kActiveNpuSocProfile.biosVersion);
+        (void)RtlStringCbCopyW(g->GpuArchitecture, sizeof(g->GpuArchitecture), epi::cdsp::kActiveNpuSocProfile.adapterDesc);
         return STATUS_SUCCESS;
     }
 
@@ -539,10 +539,10 @@ NTSTATUS APIENTRY NpuGetNodeMetadata(_In_ CONST HANDLE, _In_ UINT NodeOrdinal, _
     RtlZeroMemory(p, sizeof(*p));
     if (NodeOrdinal == epi::npu::kNodeCompute) {
         p->EngineType = DXGK_ENGINE_TYPE_OTHER;
-        (void)RtlStringCbCopyW(p->FriendlyName, sizeof(p->FriendlyName), L"Compute");
+        (void)RtlStringCbCopyW(p->FriendlyName, sizeof(p->FriendlyName), epi::cdsp::kActiveNpuSocProfile.computeNodeName);
     } else {
         p->EngineType = DXGK_ENGINE_TYPE_COPY;
-        (void)RtlStringCbCopyW(p->FriendlyName, sizeof(p->FriendlyName), L"Copy");
+        (void)RtlStringCbCopyW(p->FriendlyName, sizeof(p->FriendlyName), epi::cdsp::kActiveNpuSocProfile.copyNodeName);
     }
     p->GpuMmuSupported = TRUE;
     return STATUS_SUCCESS;

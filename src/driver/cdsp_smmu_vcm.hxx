@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../common/cdsp_soc_profile.hxx"
+
 namespace epi::cdsp::vcm {
 
 constexpr GUID kClass = {0x36079AE4, 0x78E8, 0x452D, {0xAF, 0x50, 0x0C, 0xFF, 0x78, 0xB2, 0xF1, 0xCA}};
@@ -18,10 +20,10 @@ constexpr USHORT kVersion = 0;
 constexpr ULONG kTag = 0x49554D4Du;  // 'MMUI'
 constexpr ULONG64 kNoAddress = 1ull;
 
-constexpr ULONG kClientFastrpc = 0x17u;
+constexpr ULONG kClientFastrpc = kActiveCdspSocProfile.smmuClientFastrpc;
 constexpr ULONG kMaxRecords = 12u;  // 8 + 12 * 24 = 0x128 bytes
-constexpr ULONG64 kPoolStart = 0x80000000ull;
-constexpr ULONG64 kPoolSize = 0x78000000ull;
+constexpr ULONG64 kPoolStart = kActiveCdspSocProfile.vcmPoolStart;
+constexpr ULONG64 kPoolSize = kActiveCdspSocProfile.vcmPoolSize;
 constexpr ULONG64 kReserveUnit = 0x4000ull;
 constexpr ULONG kReserveFlags = 0x1E1u;  // read/write, non-cached
 

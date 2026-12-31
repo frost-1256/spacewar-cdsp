@@ -11,11 +11,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "../common/cdsp_soc_profile.hxx"
 #include "epinpu_escape.h"
 
 namespace epi::npu {
 
-constexpr uint32_t kNodes = 2u;              // 0 = Compute (Hexagon HVX/HMX), 1 = Copy/Paging
+constexpr uint32_t kNodes = epi::cdsp::kActiveNpuSocProfile.nodeCount;  // 0 = Compute (Hexagon HVX/HMX), 1 = Copy/Paging
 constexpr uint32_t kNodeCompute = 0u;
 constexpr uint32_t kNodeCopy = 1u;
 constexpr uint32_t kMaxQueueDepth = 64u;

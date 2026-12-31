@@ -2,6 +2,7 @@
 // Client for the GLINK kernel interface of qcglink7325.sys.
 
 #include "epi_glink.hxx"
+#include "../common/cdsp_soc_profile.hxx"
 
 #if defined(_KERNEL_MODE) || defined(EPI_GLINK_HOST_SHIM)
 
@@ -160,7 +161,7 @@ void EpiGlinkClient::ThreadMain()
 BOOLEAN EpiGlinkClient::OpenChannel()
 {
     GLINK_OPEN_CONFIG cfg = {};
-    cfg.Transport = EPI_GLINK_XPORT_SMEM;
+    cfg.Transport = epi::cdsp::kActiveCdspSocProfile.glinkTransport;
     cfg.RemoteSs = m_Edge;
     cfg.Name = m_Channel;
     cfg.Priv = this;
@@ -256,7 +257,7 @@ NTSTATUS EpiGlinkClient::Start(const EPI_GLINK_CLIENT_CONFIG* Cfg)
 
     GLINK_LINK_ID link = {};
     link.Version = EPI_GLINK_LINK_ID_VERSION;
-    link.Xport = EPI_GLINK_XPORT_SMEM;
+    link.Xport = epi::cdsp::kActiveCdspSocProfile.glinkTransport;
     link.RemoteSs = m_Edge;
     link.LinkNotifier = OnLinkState;
     GLINK_STATUS rc = m_If.RegisterLinkStateCb(&link, this);

@@ -8,7 +8,7 @@ Signature   = "$Windows NT$"
 Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/31/2026,1.0.0.8
+DriverVer   = 12/31/2026,1.0.0.9
 CatalogFile = epicdsp.cat
 PnpLockdown = 1
 
@@ -45,10 +45,12 @@ ServiceBinary = %13%\EpiCdsp.sys
 AddReg        = EpiCdsp.Service.AddReg
 
 ; 0x00010003: REG_DWORD, preserve existing value on reinstall
-;   AutoConnect  1: open GLINK "cdsp"/"fastrpcglink-apps-dsp" at boot; 0: on demand only (default)
-;   AutoGuard    crash-loop guard flushed to disk before auto-connect, cleared after 60s healthy uptime
+;   AutoConnect     1: open GLINK "cdsp"/"fastrpcglink-apps-dsp" at boot; 0: on demand only (default)
+;   EnableAutoGuard 1: enable AutoGuard crash-loop lockout (for new-SoC bring-up); 0: disabled (default)
+;   AutoGuard       crash-loop guard flushed to disk before auto-connect, cleared after 60s healthy uptime
 [EpiCdsp.Service.AddReg]
 HKR,Parameters,AutoConnect,0x00010003,0
+HKR,Parameters,EnableAutoGuard,0x00010003,0
 HKR,Parameters,AutoGuard,0x00010003,0
 
 [EpiCdsp_Device.NT.Wdf]

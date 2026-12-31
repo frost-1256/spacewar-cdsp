@@ -15,4 +15,11 @@ echo === cdsp_test (x64 ASan) ===
 cl /nologo /EHsc /W4 /WX /O2 /Zi /std:c++17 /permissive- /utf-8 /MT /fsanitize=address ^
  /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\cdsp_test.exe" "%ROOT%\tests\cdsp_test.cxx" /link /INCREMENTAL:NO || exit /b 1
 "%OUT%\cdsp_test.exe" || exit /b 1
+
+set "POUT=%ROOT%\build\test\soc_profile_test"
+if not exist "%POUT%" mkdir "%POUT%"
+echo === soc_profile_test (x64 ASan) ===
+cl /nologo /EHsc /W4 /WX /O2 /Zi /std:c++17 /permissive- /utf-8 /MT /fsanitize=address ^
+ /Fo"%POUT%\\" /Fd"%POUT%\\" /Fe"%POUT%\soc_profile_test.exe" "%ROOT%\tests\soc_profile_test.cxx" /link /INCREMENTAL:NO || exit /b 1
+"%POUT%\soc_profile_test.exe" || exit /b 1
 echo HOST_TESTS_OK

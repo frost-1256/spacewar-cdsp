@@ -13,28 +13,31 @@
 #pragma once
 #include <stdint.h>
 
+#include "../common/cdsp_soc_profile.hxx"
+
 namespace epi::cdsp::smmu {
 
-constexpr uint32_t kBase = 0x15000000u;
-constexpr uint32_t kSmrs = 75u;
-constexpr uint32_t kBanks = 61u;
+constexpr uint32_t kBase = kActiveCdspSocProfile.smmuBase;
+constexpr uint32_t kSmrs = kActiveCdspSocProfile.smmuSmrs;
+constexpr uint32_t kBanks = kActiveCdspSocProfile.smmuBanks;
 constexpr uint32_t kFaultBits = 0x1FEu;
-constexpr uint32_t kStreams = 13u;
+constexpr uint32_t kStreams = kActiveCdspSocProfile.smmuCbCount;
 constexpr uint32_t kSmrValid = 0x80000000u;
-constexpr uint32_t kSmrMask = 0x0420u;
+constexpr uint32_t kSmrMask = kActiveCdspSocProfile.smmuSmrMask;
 constexpr uint32_t kExpectedSmrPrefix = kSmrValid | (kSmrMask << 16);  // 0x84200000u
-constexpr uint32_t kSidPos = 32u;
+constexpr uint32_t kSidPos = kActiveCdspSocProfile.smmuSidPos;
 
-struct Expected {
-    uint32_t sid;
-    uint32_t bank;
-};
+using Expected = CdspSmmuStream;
 
+static_assert(kStreams == 13u, "Report::streams ABI size matches SM7325 CB25..CB37");
 constexpr Expected kExpected[kStreams] = {
-    {0x1181u, 25u}, {0x1182u, 26u}, {0x1183u, 27u}, {0x1184u, 28u},
-    {0x1185u, 29u}, {0x1186u, 30u}, {0x1187u, 31u}, {0x1188u, 32u},
-    {0x118Bu, 33u}, {0x118Cu, 34u}, {0x118Du, 35u}, {0x118Eu, 36u},
-    {0x118Fu, 37u},
+    kActiveCdspSocProfile.smmuStreams[0],  kActiveCdspSocProfile.smmuStreams[1],
+    kActiveCdspSocProfile.smmuStreams[2],  kActiveCdspSocProfile.smmuStreams[3],
+    kActiveCdspSocProfile.smmuStreams[4],  kActiveCdspSocProfile.smmuStreams[5],
+    kActiveCdspSocProfile.smmuStreams[6],  kActiveCdspSocProfile.smmuStreams[7],
+    kActiveCdspSocProfile.smmuStreams[8],  kActiveCdspSocProfile.smmuStreams[9],
+    kActiveCdspSocProfile.smmuStreams[10], kActiveCdspSocProfile.smmuStreams[11],
+    kActiveCdspSocProfile.smmuStreams[12],
 };
 
 enum Blocker : uint32_t {

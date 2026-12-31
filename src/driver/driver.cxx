@@ -18,6 +18,8 @@
 #include <ntifs.h>
 #include <wdf.h>
 
+#include "../common/autoguard.hxx"
+#include "../common/cdsp_soc_profile.hxx"
 #include "../common/epicdsp_ioctl.h"
 #include "../glink/epi_glink.hxx"
 #include "../rpc/apps_mem.hxx"
@@ -37,11 +39,15 @@ namespace csmmu = epi::cdsp::smmu;
 namespace cvcm = epi::cdsp::vcm;
 
 constexpr ULONG kTag = 'dCpE';
-#ifndef EPICDSP_FOLDER
-#define EPICDSP_FOLDER L"\\SystemRoot\\System32\\drivers\\Firmware\\EpiCdsp"
+#ifdef EPICDSP_FOLDER
+constexpr PCWSTR kPrimaryFwFolder = EPICDSP_FOLDER;
+#else
+constexpr PCWSTR kPrimaryFwFolder = epi::cdsp::kActiveCdspSocProfile.primaryFwFolder;
 #endif
-#ifndef EPICDSP_LEGACY_FOLDER
-#define EPICDSP_LEGACY_FOLDER L"\\??\\C:\\ProgramData\\spacewar-cdsp"
+#ifdef EPICDSP_LEGACY_FOLDER
+constexpr PCWSTR kLegacyFwFolder = EPICDSP_LEGACY_FOLDER;
+#else
+constexpr PCWSTR kLegacyFwFolder = epi::cdsp::kActiveCdspSocProfile.legacyFwFolder;
 #endif
 
 constexpr uint32_t kListenerCallBlock = 0x420000u;  // 4.125 MiB metadata + bounce for next2 (supports large .so reads)
@@ -290,8 +296,13 @@ public:
 
     void AutoStart() {
         const bool autoConnect = ReadParameter(L"AutoConnect", 0) == 1;
-        if (!autoConnect) return;
-        if (ReadParameter(L"AutoGuard", 0) != 0) {
+        const bool enableAutoGuard = autoConnect && (ReadParameter(L"EnableAutoGuard", 0) == 1);
+        const epi::cdsp::AutoStartAction action = epi::cdsp::DecideAutoStart(
+            autoConnect, enableAutoGuard, []() { return static_cast<uint32_t>(ReadParameter(L"AutoGuard", 0)); });
+        switch (action) {
+        case epi::cdsp::AutoStartAction::Skip:
+            return;
+        case epi::cdsp::AutoStartAction::BlockedByGuard: {
             KLOCK_QUEUE_HANDLE lock;
             KeAcquireInStackQueuedSpinLock(&m_lock, &lock);
             m_status.DriverState = EpiCdspAutoBlocked;
@@ -300,7 +311,12 @@ public:
             Note("guard", "AutoGuard tripped; automatic CDSP connect skipped");
             return;
         }
-        m_guardPending = true;
+        case epi::cdsp::AutoStartAction::StartGuarded:
+            m_guardPending = true;
+            break;
+        case epi::cdsp::AutoStartAction::StartUnguarded:
+            break;
+        }
         (void)EnsureGlinkStarted(true);
     }
 
@@ -374,7 +390,7 @@ public:
             KeReleaseGuardedMutex(&m_glinkLock);
             return STATUS_SUCCESS;
         }
-        if (automatic && m_guardPending) {
+        if (epi::cdsp::ShouldWriteAutoGuard(automatic, m_guardPending)) {
             NTSTATUS gst = STATUS_UNSUCCESSFUL;
             for (uint32_t i = 0; i < kGuardTries; ++i) {
                 gst = WriteParameter(L"AutoGuard", 1);
@@ -407,8 +423,8 @@ public:
         }
 
         EPI_GLINK_CLIENT_CONFIG cfg = {};
-        cfg.Edge = EPI_GLINK_EDGE_CDSP;
-        cfg.Channel = EPI_GLINK_CHANNEL_FASTRPC;
+        cfg.Edge = epi::cdsp::kActiveCdspSocProfile.glinkEdge;
+        cfg.Channel = epi::cdsp::kActiveCdspSocProfile.glinkChannel;
         cfg.IntentCount = 32;
         cfg.IntentSize = 64;
         cfg.Ctx = this;
@@ -683,12 +699,13 @@ void Session::ListenerMain() {
     const struct {
         uint32_t nameSize;
         uint32_t errSize;
-    } openSizes = {sizeof(frpc::kDefaultListenerCdsp), sizeof(errText)};
+    } openSizes = {static_cast<uint32_t>(strlen(epi::cdsp::kActiveCdspSocProfile.defaultListenerName) + 1u), sizeof(errText)};
     struct {
         uint32_t handle;
         int32_t err;
     } opened = {};
-    const frpc::InArg openIn[] = {{&openSizes, sizeof(openSizes)}, {frpc::kDefaultListenerCdsp, sizeof(frpc::kDefaultListenerCdsp)}};
+    const frpc::InArg openIn[] = {{&openSizes, sizeof(openSizes)},
+                                  {epi::cdsp::kActiveCdspSocProfile.defaultListenerName, openSizes.nameSize}};
     const frpc::OutArg openOut[] = {{&opened, sizeof(opened)}, {errText, sizeof(errText)}};
     int32_t dspRes = 0;
 
@@ -765,13 +782,13 @@ void Session::ListenerMain() {
 }
 
 NTSTATUS OpenFirmwareFolder(epi::cdsp::driver::KernelFiles& files, const char** openedNote) {
-    NTSTATUS st = files.OpenRoot(EPICDSP_FOLDER);
+    NTSTATUS st = files.OpenRoot(kPrimaryFwFolder);
     if (NT_SUCCESS(st)) {
         if (openedNote) *openedNote = "opened \\SystemRoot\\System32\\drivers\\Firmware\\EpiCdsp";
         return st;
     }
     if (st == STATUS_OBJECT_NAME_NOT_FOUND || st == STATUS_OBJECT_PATH_NOT_FOUND) {
-        const NTSTATUS legacy = files.OpenRoot(EPICDSP_LEGACY_FOLDER);
+        const NTSTATUS legacy = files.OpenRoot(kLegacyFwFolder);
         if (NT_SUCCESS(legacy)) {
             if (openedNote) *openedNote = "opened legacy C:\\ProgramData\\spacewar-cdsp";
             return legacy;
@@ -1110,7 +1127,8 @@ NTSTATUS HandleInitCreate(Engine* eng, FileContext* fctx, WDFREQUEST request, si
     if (in.ShellName[0]) {
         for (uint32_t i = 0; i < sizeof(shellName) - 1 && in.ShellName[i]; ++i) shellName[i] = in.ShellName[i];
     } else {
-        const char* defShell = isUnsigned ? "fastrpc_shell_unsigned_3" : "fastrpc_shell_3";
+        const char* defShell = isUnsigned ? epi::cdsp::kActiveCdspSocProfile.defaultUnsignedShell
+                                          : epi::cdsp::kActiveCdspSocProfile.defaultSignedShell;
         RtlCopyMemory(shellName, defShell, strlen(defShell) + 1);
     }
 
