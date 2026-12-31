@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // libcdsprpc.dll — Open-source ABI-compatible FastRPC user-mode client for \\.\EpiCdsp.
-// Inbox-only imports: KERNEL32.dll ONLY.
+// Supports Qualcomm QNN HTP v68 (QnnHtpV68Stub.dll / onnxruntime-qnn) and automatic
+// fail-open EpiNpu MCDM Node-0 utilization tracking (opt-out: EPINPU_DISABLE_TELEMETRY=1).
+// Static inbox-only imports: KERNEL32.dll ONLY.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -12,35 +14,28 @@
 
 #include "../common/epicdsp_ioctl.h"
 #include "cdsprpc.h"
+#include "cdsprpc_core.hxx"
+#include "npu_telemetry.hxx"
 
 namespace {
-
-constexpr uint32_t kMaxRpcMemEntries = 256u;
-
-struct RpcMemEntry {
-    void* ptr = nullptr;
-    size_t size = 0;
-    int32_t fd = -1;
-    uint64_t dspVaddr = 0;
-    bool driverMapped = false;
-};
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 HANDLE g_device = INVALID_HANDLE_VALUE;
 bool g_sessionCreated = false;
-bool g_unsignedModule = false;
 uint32_t g_clientId = 0;
-int32_t g_nextFallbackFd = 0x1000;
-RpcMemEntry g_memTable[kMaxRpcMemEntries] = {};
 
-size_t StrLenBounded(const char* s, size_t limit) {
+epi::cdsprpc::ControlConfig g_ctrl = {};
+epi::cdsprpc::MemTracker g_mem;
+epi::cdsprpc::npu_client::AutoNpuReporter g_npu;
+
+size_t StrLenBounded(const char* s, size_t limit) noexcept {
     if (!s) return 0;
     size_t n = 0;
     while (n < limit && s[n]) ++n;
     return n;
 }
 
-bool EnsureSessionLocked() {
+bool EnsureSessionLocked() noexcept {
     if (g_device == INVALID_HANDLE_VALUE) {
         g_device = CreateFileW(EPICDSP_WIN32_PATH, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -49,7 +44,7 @@ bool EnsureSessionLocked() {
     if (g_sessionCreated) return true;
 
     EPICDSP_INIT_CREATE_IN in = {};
-    in.Flags = g_unsignedModule ? EPICDSP_CREATE_UNSIGNED : 0u;
+    in.Flags = g_ctrl.unsignedModule ? EPICDSP_CREATE_UNSIGNED : 0u;
     in.TimeoutMs = 10000u;
     EPICDSP_INIT_CREATE_OUT out = {};
     DWORD returned = 0;
@@ -71,7 +66,66 @@ bool EnsureSessionLocked() {
     return false;
 }
 
-int DoInvoke(HANDLE dev, uint32_t handle, uint32_t scalars, const remote_arg* pra) {
+void* Win32AllocPages(size_t bytes, bool noAccess, void*) noexcept {
+    return VirtualAlloc(nullptr, bytes, noAccess ? MEM_RESERVE : (MEM_COMMIT | MEM_RESERVE),
+                        noAccess ? PAGE_NOACCESS : PAGE_READWRITE);
+}
+
+void Win32FreePages(void* ptr, size_t, void*) noexcept {
+    if (ptr) (void)VirtualFree(ptr, 0, MEM_RELEASE);
+}
+
+bool Win32HasSession(void*) noexcept {
+    return g_device != INVALID_HANDLE_VALUE && g_sessionCreated;
+}
+
+bool Win32EnsureSession(void*) noexcept {
+    return EnsureSessionLocked();
+}
+
+bool Win32DriverMmap(bool dspMap, uint32_t attrs, uint64_t length, uint64_t vaddrIn,
+                     int32_t& outFd, uint64_t& outDspVaddr, uint64_t& outLength, void*) noexcept {
+    outFd = -1;
+    outDspVaddr = 0u;
+    outLength = 0u;
+    if (g_device == INVALID_HANDLE_VALUE || !g_sessionCreated) return false;
+
+    EPICDSP_MMAP_IN mi = {};
+    mi.Flags = dspMap ? EPICDSP_MMAP_DSP_MAP : 0u;
+    mi.Attrs = attrs;
+    mi.Length = length;
+    mi.DspVaddrIn = vaddrIn;
+    EPICDSP_MMAP_OUT mo = {};
+    DWORD ret = 0;
+    if (!DeviceIoControl(g_device, IOCTL_EPICDSP_MMAP, &mi, sizeof(mi), &mo, sizeof(mo), &ret, nullptr) || mo.Fd <= 0) {
+        return false;
+    }
+    outFd = mo.Fd;
+    outDspVaddr = mo.DspVaddr;
+    outLength = mo.Length;
+    return true;
+}
+
+void Win32DriverMunmap(int32_t driverFd, uint64_t dspVaddr, uint64_t length, void*) noexcept {
+    if (g_device == INVALID_HANDLE_VALUE || driverFd <= 0) return;
+    EPICDSP_MUNMAP_IN ui = {driverFd, 0u, dspVaddr, length};
+    EPICDSP_MUNMAP_OUT uo = {};
+    DWORD ret = 0;
+    (void)DeviceIoControl(g_device, IOCTL_EPICDSP_MUNMAP, &ui, sizeof(ui), &uo, sizeof(uo), &ret, nullptr);
+}
+
+epi::cdsprpc::RpcMemBackend MakeBackend() noexcept {
+    epi::cdsprpc::RpcMemBackend be = {};
+    be.allocPages = Win32AllocPages;
+    be.freePages = Win32FreePages;
+    be.hasSession = Win32HasSession;
+    be.ensureSession = Win32EnsureSession;
+    be.driverMmap = Win32DriverMmap;
+    be.driverMunmap = Win32DriverMunmap;
+    return be;
+}
+
+int DoInvoke(HANDLE dev, uint32_t handle, uint32_t scalars, const remote_arg* pra) noexcept {
     const uint32_t total = epi::frpc::ScalarsTotal(scalars);
     const uint32_t nIn = epi::frpc::ScalarsIn(scalars);
     const uint32_t nOut = epi::frpc::ScalarsOut(scalars);
@@ -98,10 +152,11 @@ int DoInvoke(HANDLE dev, uint32_t handle, uint32_t scalars, const remote_arg* pr
         }
     }
 
+    const uint64_t pulseToken = g_npu.BeginWork(handle);
     DWORD returned = 0;
-    if (!DeviceIoControl(dev, IOCTL_EPICDSP_INVOKE, &req, sizeof(req), &req, sizeof(req), &returned, nullptr)) {
-        return -1;
-    }
+    const BOOL ok = DeviceIoControl(dev, IOCTL_EPICDSP_INVOKE, &req, sizeof(req), &req, sizeof(req), &returned, nullptr);
+    g_npu.EndWork(pulseToken);
+    if (!ok) return -1;
     return req.DspResult;
 }
 
@@ -109,22 +164,29 @@ int DoInvoke(HANDLE dev, uint32_t handle, uint32_t scalars, const remote_arg* pr
 
 extern "C" {
 
+int remote_handle_control(uint32_t req, void* data, uint32_t datalen) {
+    AcquireSRWLockExclusive(&g_lock);
+    const int rc = epi::cdsprpc::ApplyHandleControl(g_ctrl, req, data, datalen);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
+
+int remote_handle64_control(remote_handle64, uint32_t req, void* data, uint32_t datalen) {
+    return remote_handle_control(req, data, datalen);
+}
+
 int remote_session_control(uint32_t req, void* data, uint32_t datalen) {
-    if (req == DSPRPC_CONTROL_UNSIGNED_MODULE) {
-        if (!data || datalen < sizeof(remote_rpc_control_unsigned_module)) return -1;
-        const auto* cfg = static_cast<const remote_rpc_control_unsigned_module*>(data);
-        if (cfg->domain != CDSP_DOMAIN_ID && cfg->domain != -1) return -1;
-        AcquireSRWLockExclusive(&g_lock);
-        g_unsignedModule = (cfg->enable != 0);
-        ReleaseSRWLockExclusive(&g_lock);
-        return 0;
-    }
-    if (req == DSPRPC_GET_DOMAIN) {
-        if (!data || datalen < sizeof(int32_t)) return -1;
-        *static_cast<int32_t*>(data) = CDSP_DOMAIN_ID;
-        return 0;
-    }
-    return -1;
+    AcquireSRWLockExclusive(&g_lock);
+    const int rc = epi::cdsprpc::ApplySessionControl(g_ctrl, req, data, datalen);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
+
+int remote_set_mode(uint32_t mode) {
+    AcquireSRWLockExclusive(&g_lock);
+    const int rc = epi::cdsprpc::ApplySetMode(g_ctrl, mode);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
 }
 
 int remote_handle64_open(const char* name, remote_handle64* ph) {
@@ -207,108 +269,122 @@ int remote_handle_invoke(remote_handle h, uint32_t dwScalars, remote_arg* pra) {
 
 int remote_handle_close(remote_handle h) { return remote_handle64_close(static_cast<remote_handle64>(h)); }
 
-void rpcmem_init(void) {}
-
-void rpcmem_deinit(void) {
+int remote_mmap64(int fd, uint32_t flags, uint64_t vaddrin, int64_t size, uint64_t* vaddrout) {
     AcquireSRWLockExclusive(&g_lock);
-    for (RpcMemEntry& e : g_memTable) {
-        if (!e.ptr) continue;
-        if (e.driverMapped && g_device != INVALID_HANDLE_VALUE) {
-            EPICDSP_MUNMAP_IN ui = {e.fd, 0u, e.dspVaddr, e.size};
-            EPICDSP_MUNMAP_OUT uo = {};
-            DWORD ret = 0;
-            (void)DeviceIoControl(g_device, IOCTL_EPICDSP_MUNMAP, &ui, sizeof(ui), &uo, sizeof(uo), &ret, nullptr);
-        }
-        VirtualFree(e.ptr, 0, MEM_RELEASE);
-        e = RpcMemEntry{};
+    const int rc = g_mem.Mmap64(MakeBackend(), fd, flags, vaddrin, size, vaddrout);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
+
+int remote_munmap64(uint64_t vaddrout, int64_t size) {
+    AcquireSRWLockExclusive(&g_lock);
+    const int rc = g_mem.Munmap64(MakeBackend(), vaddrout, size);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
+
+int remote_mmap(int fd, uint32_t flags, uint32_t vaddrin, int size, uint32_t* vaddrout) {
+    if (!vaddrout || size <= 0) return -1;
+    uint64_t out64 = 0;
+    const int rc = remote_mmap64(fd, flags, static_cast<uint64_t>(vaddrin), static_cast<int64_t>(size), &out64);
+    if (rc != 0) return rc;
+    if (out64 > 0xFFFFFFFFull) {
+        (void)remote_munmap64(out64, static_cast<int64_t>(size));
+        return -1;
     }
+    *vaddrout = static_cast<uint32_t>(out64);
+    return 0;
+}
+
+int remote_munmap(uint32_t vaddrout, int size) {
+    if (size <= 0) return -1;
+    return remote_munmap64(static_cast<uint64_t>(vaddrout), static_cast<int64_t>(size));
+}
+
+int fastrpc_mmap(int domain, int fd, void* addr, int offset, size_t length, uint32_t flags) {
+    AcquireSRWLockExclusive(&g_lock);
+    const int rc = g_mem.FastrpcMmap(MakeBackend(), domain, fd, addr, offset, length, flags);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
+
+int fastrpc_munmap(int domain, int fd, void* addr, size_t length) {
+    AcquireSRWLockExclusive(&g_lock);
+    const int rc = g_mem.FastrpcMunmap(MakeBackend(), domain, fd, addr, length);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
+
+void remote_register_buf(void* buf, int size, int fd) {
+    remote_register_buf_attr(buf, size, fd, 0);
+}
+
+void remote_register_buf_attr(void* buf, int size, int fd, int attr) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_mem.RegisterBufAttr(MakeBackend(), buf, size, fd, attr);
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-void* rpcmem_alloc(int, uint32_t flags, int size) {
-    if (size <= 0) return nullptr;
-    const size_t aligned = (static_cast<size_t>(size) + 0xFFFu) & ~static_cast<size_t>(0xFFFu);
-    void* ptr = VirtualAlloc(nullptr, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!ptr) return nullptr;
+int remote_register_dma_handle(int fd, uint32_t len) {
+    return remote_register_dma_handle_attr(fd, len, 0u);
+}
 
+int remote_register_dma_handle_attr(int fd, uint32_t len, uint32_t attr) {
     AcquireSRWLockExclusive(&g_lock);
-    RpcMemEntry* slot = nullptr;
-    for (RpcMemEntry& e : g_memTable) {
-        if (!e.ptr) {
-            slot = &e;
-            break;
-        }
-    }
-    if (!slot) {
-        ReleaseSRWLockExclusive(&g_lock);
-        VirtualFree(ptr, 0, MEM_RELEASE);
-        return nullptr;
-    }
+    const int rc = g_mem.RegisterDmaHandleAttr(fd, len, attr);
+    ReleaseSRWLockExclusive(&g_lock);
+    return rc;
+}
 
-    int32_t fd = -1;
-    uint64_t dspVaddr = 0;
-    bool driverMapped = false;
-    if (g_device != INVALID_HANDLE_VALUE && g_sessionCreated) {
-        EPICDSP_MMAP_IN mi = {};
-        mi.Flags = flags;
-        mi.Length = aligned;
-        EPICDSP_MMAP_OUT mo = {};
-        DWORD ret = 0;
-        if (DeviceIoControl(g_device, IOCTL_EPICDSP_MMAP, &mi, sizeof(mi), &mo, sizeof(mo), &ret, nullptr) && mo.Fd > 0) {
-            fd = mo.Fd;
-            dspVaddr = mo.DspVaddr;
-            driverMapped = true;
-        }
-    }
-    if (fd < 0) fd = g_nextFallbackFd++;
-
-    slot->ptr = ptr;
-    slot->size = aligned;
-    slot->fd = fd;
-    slot->dspVaddr = dspVaddr;
-    slot->driverMapped = driverMapped;
+void* remote_register_fd(int fd, int size) {
+    AcquireSRWLockExclusive(&g_lock);
+    void* ptr = g_mem.RegisterFd(MakeBackend(), fd, size);
     ReleaseSRWLockExclusive(&g_lock);
     return ptr;
 }
 
-void rpcmem_free(void* po) {
-    if (!po) return;
+void rpcmem_init(void) {}
+
+void rpcmem_deinit(void) {
     AcquireSRWLockExclusive(&g_lock);
-    for (RpcMemEntry& e : g_memTable) {
-        if (e.ptr != po) continue;
-        if (e.driverMapped && g_device != INVALID_HANDLE_VALUE) {
-            EPICDSP_MUNMAP_IN ui = {e.fd, 0u, e.dspVaddr, e.size};
-            EPICDSP_MUNMAP_OUT uo = {};
-            DWORD ret = 0;
-            (void)DeviceIoControl(g_device, IOCTL_EPICDSP_MUNMAP, &ui, sizeof(ui), &uo, sizeof(uo), &ret, nullptr);
-        }
-        VirtualFree(e.ptr, 0, MEM_RELEASE);
-        e = RpcMemEntry{};
-        break;
-    }
+    g_mem.Deinit(MakeBackend());
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void* rpcmem_alloc2(int, uint32_t flags, size_t size) {
+    AcquireSRWLockExclusive(&g_lock);
+    void* ptr = g_mem.Alloc(MakeBackend(), flags, size);
+    ReleaseSRWLockExclusive(&g_lock);
+    return ptr;
+}
+
+void* rpcmem_alloc(int heapid, uint32_t flags, int size) {
+    if (size <= 0) return nullptr;
+    return rpcmem_alloc2(heapid, flags, static_cast<size_t>(size));
+}
+
+void rpcmem_free(void* po) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_mem.Free(MakeBackend(), po);
     ReleaseSRWLockExclusive(&g_lock);
 }
 
 int rpcmem_to_fd(void* po) {
-    if (!po) return -1;
-    int fd = -1;
     AcquireSRWLockShared(&g_lock);
-    for (const RpcMemEntry& e : g_memTable) {
-        if (e.ptr == po) {
-            fd = e.fd;
-            break;
-        }
-    }
+    const int fd = g_mem.ToFd(po);
     ReleaseSRWLockShared(&g_lock);
     return fd;
 }
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_DETACH) {
-        rpcmem_deinit();
-        if (g_device != INVALID_HANDLE_VALUE) {
-            CloseHandle(g_device);
-            g_device = INVALID_HANDLE_VALUE;
+        g_npu.Shutdown(reserved != nullptr);
+        if (reserved == nullptr) {
+            rpcmem_deinit();
+            if (g_device != INVALID_HANDLE_VALUE) {
+                CloseHandle(g_device);
+                g_device = INVALID_HANDLE_VALUE;
+            }
         }
     }
     return TRUE;

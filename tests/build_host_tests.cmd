@@ -1,5 +1,5 @@
 @echo off
-rem Builds and runs x64 AddressSanitizer host unit tests (cdsp_test.exe). Never touches any phone.
+rem Builds and runs x64 AddressSanitizer host unit tests (cdsp_test.exe, soc_profile_test.exe, cdsprpc_test.exe). Never touches any phone.
 setlocal
 if not defined EWDK set "EWDK=H:"
 call "%EWDK%\BuildEnv\SetupBuildEnv.cmd" amd64 >nul 2>&1
@@ -22,4 +22,11 @@ echo === soc_profile_test (x64 ASan) ===
 cl /nologo /EHsc /W4 /WX /O2 /Zi /std:c++17 /permissive- /utf-8 /MT /fsanitize=address ^
  /Fo"%POUT%\\" /Fd"%POUT%\\" /Fe"%POUT%\soc_profile_test.exe" "%ROOT%\tests\soc_profile_test.cxx" /link /INCREMENTAL:NO || exit /b 1
 "%POUT%\soc_profile_test.exe" || exit /b 1
+
+set "ROUT=%ROOT%\build\test\cdsprpc_test"
+if not exist "%ROUT%" mkdir "%ROUT%"
+echo === cdsprpc_test (x64 ASan) ===
+cl /nologo /EHsc /W4 /WX /O2 /Zi /std:c++17 /permissive- /utf-8 /MT /fsanitize=address ^
+ /Fo"%ROUT%\\" /Fd"%ROUT%\\" /Fe"%ROUT%\cdsprpc_test.exe" "%ROOT%\tests\cdsprpc_test.cxx" /link /INCREMENTAL:NO || exit /b 1
+"%ROUT%\cdsprpc_test.exe" || exit /b 1
 echo HOST_TESTS_OK

@@ -1,14 +1,29 @@
 LIBRARY libcdsprpc
 EXPORTS
-    remote_handle64_open
-    remote_handle64_invoke
-    remote_handle64_close
     remote_handle_open
     remote_handle_invoke
     remote_handle_close
+    remote_handle64_open
+    remote_handle64_invoke
+    remote_handle64_close
+    remote_handle_control
+    remote_handle64_control
     remote_session_control
+    remote_mmap
+    remote_munmap
+    remote_mmap64
+    remote_munmap64
+    remote_register_buf
+    remote_register_buf_attr
+    remote_register_dma_handle
+    remote_register_dma_handle_attr
+    remote_register_fd
     rpcmem_init
     rpcmem_deinit
     rpcmem_alloc
+    rpcmem_alloc2
     rpcmem_free
     rpcmem_to_fd
+    remote_set_mode
+    fastrpc_mmap
+    fastrpc_munmap
