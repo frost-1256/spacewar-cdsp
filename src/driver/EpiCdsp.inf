@@ -1,0 +1,64 @@
+; SPDX-License-Identifier: MIT
+; EpiCdsp.inf - Open-source Hexagon CDSP FastRPC driver for Nothing Phone (1) "spacewar" (SM7325)
+;
+; ROOT\EPICDSP : root-enumerated devnode (devcon install), requires zero DSDT edits
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/31/2026,1.0.0.7
+CatalogFile = epicdsp.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiCdsp.sys = 1
+
+[DestinationDirs]
+EpiCdsp.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiCdsp, NTarm64.10.0...22000
+
+[EpiCdsp.NTarm64.10.0...22000]
+%DeviceDesc% = EpiCdsp_Device, ROOT\EPICDSP
+
+[EpiCdsp_Device.NT]
+CopyFiles = EpiCdsp.CopyFiles
+
+[EpiCdsp.CopyFiles]
+EpiCdsp.sys
+
+[EpiCdsp_Device.NT.Services]
+AddService = EpiCdsp, 0x00000002, EpiCdsp.Service
+
+[EpiCdsp.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EpiCdsp.sys
+AddReg        = EpiCdsp.Service.AddReg
+
+; 0x00010003: REG_DWORD, preserve existing value on reinstall
+;   AutoConnect  1: open GLINK "cdsp"/"fastrpcglink-apps-dsp" at boot; 0: on demand only (default)
+;   AutoGuard    crash-loop guard flushed to disk before auto-connect, cleared after 60s healthy uptime
+[EpiCdsp.Service.AddReg]
+HKR,Parameters,AutoConnect,0x00010003,0
+HKR,Parameters,AutoGuard,0x00010003,0
+
+[EpiCdsp_Device.NT.Wdf]
+KmdfService = EpiCdsp, EpiCdsp.Wdf
+
+[EpiCdsp.Wdf]
+KmdfLibraryVersion = 1.31
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "Nothing Phone (1) CDSP FastRPC Install Disk"
+DeviceDesc   = "Nothing Phone (1) Hexagon CDSP FastRPC Driver"
+ServiceName  = "Nothing Phone (1) Hexagon CDSP FastRPC (EpiCdsp)"

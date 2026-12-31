@@ -1,0 +1,14 @@
+LIBRARY libcdsprpc
+EXPORTS
+    remote_handle64_open
+    remote_handle64_invoke
+    remote_handle64_close
+    remote_handle_open
+    remote_handle_invoke
+    remote_handle_close
+    remote_session_control
+    rpcmem_init
+    rpcmem_deinit
+    rpcmem_alloc
+    rpcmem_free
+    rpcmem_to_fd
