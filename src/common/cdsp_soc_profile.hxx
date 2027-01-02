@@ -147,6 +147,14 @@ struct NpuSocProfile {
     uint64_t       memoryFrequency;
     int32_t        temperatureMax;
     int32_t        temperatureWarning;
+
+    // On-die TSENS v2.6 thermal sensor bank (strictly read-only MMIO)
+    uint64_t       tsensSrotBase;
+    uint64_t       tsensTmBase;
+    uint32_t       tsensSensorMask;
+    uint32_t       tsensSensorCount;
+    int32_t        tsensMinDeciC;
+    int32_t        tsensMaxDeciC;
 };
 
 inline constexpr NpuSocProfile kNpuSocProfileSm7325 = {
@@ -172,6 +180,13 @@ inline constexpr NpuSocProfile kNpuSocProfileSm7325 = {
     3200000000ULL,     // memoryFrequency
     1050,              // temperatureMax
     950,               // temperatureWarning
+
+    0x0C223000ULL,     // tsensSrotBase (SM7325 TSENS Bank 1 SROT, AOSS always-on)
+    0x0C265000ULL,     // tsensTmBase   (SM7325 TSENS Bank 1 TM, AOSS always-on)
+    0x18U,             // tsensSensorMask (channels 3 & 4 = Hexagon NPU/CDSP die sensors)
+    12U,               // tsensSensorCount (Bank 1 channels 0..11)
+    -400,              // tsensMinDeciC (-40.0 C)
+    1300,              // tsensMaxDeciC (130.0 C)
 };
 
 inline constexpr const NpuSocProfile* kNpuSocProfiles[] = {
@@ -202,5 +217,17 @@ static_assert(kCdspSocProfileSm7325.hvxUnitCount * kCdspSocProfileSm7325.hvxVect
                   kCdspSocProfileSm7325.hvxExpectedUnitsResult,
               "SM7325 HVX expectation mismatch");
 static_assert(kNpuSocProfileSm7325.nodeCount == 2U, "MCDM ComputeOnly NPU expects 2 nodes");
+static_assert((kNpuSocProfileSm7325.tsensSrotBase & 0xFFFULL) == 0ULL &&
+                  (kNpuSocProfileSm7325.tsensTmBase & 0xFFFULL) == 0ULL,
+              "TSENS SROT/TM physical bases must be 4 KiB page-aligned");
+static_assert(kNpuSocProfileSm7325.tsensSensorCount == 12U &&
+                  kNpuSocProfileSm7325.tsensSensorCount <= 16U,
+              "SM7325 TSENS Bank 1 must have 12 channels (<= 16 SROT_CTRL bits)");
+static_assert(kNpuSocProfileSm7325.tsensSensorMask != 0U &&
+                  (kNpuSocProfileSm7325.tsensSensorMask &
+                   ~((1U << kNpuSocProfileSm7325.tsensSensorCount) - 1U)) == 0U,
+              "TSENS sensor mask must only reference channels within tsensSensorCount");
+static_assert(kNpuSocProfileSm7325.tsensMinDeciC < kNpuSocProfileSm7325.tsensMaxDeciC,
+              "TSENS valid temperature range must be non-empty");
 
 }  // namespace epi::cdsp

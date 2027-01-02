@@ -40,6 +40,7 @@ using PFN_CreateContextVirtual = NTSTATUS(APIENTRY*)(D3DKMT_CREATECONTEXTVIRTUAL
 using PFN_DestroyContext = NTSTATUS(APIENTRY*)(const D3DKMT_DESTROYCONTEXT*);
 using PFN_SubmitCommand = NTSTATUS(APIENTRY*)(const D3DKMT_SUBMITCOMMAND*);
 using PFN_Escape = NTSTATUS(APIENTRY*)(const D3DKMT_ESCAPE*);
+using PFN_QueryAdapterInfo = NTSTATUS(APIENTRY*)(const D3DKMT_QUERYADAPTERINFO*);
 using PFN_DXCoreCreateAdapterFactory = HRESULT(WINAPI*)(REFIID, void**);
 
 struct KmtApi {
@@ -52,6 +53,7 @@ struct KmtApi {
     PFN_DestroyContext DestroyContext = nullptr;
     PFN_SubmitCommand SubmitCommand = nullptr;
     PFN_Escape Escape = nullptr;
+    PFN_QueryAdapterInfo QueryAdapterInfo = nullptr;
 
     bool Load() {
         gdi = LoadLibraryW(L"gdi32.dll");
@@ -64,7 +66,9 @@ struct KmtApi {
         DestroyContext = reinterpret_cast<PFN_DestroyContext>(GetProcAddress(gdi, "D3DKMTDestroyContext"));
         SubmitCommand = reinterpret_cast<PFN_SubmitCommand>(GetProcAddress(gdi, "D3DKMTSubmitCommand"));
         Escape = reinterpret_cast<PFN_Escape>(GetProcAddress(gdi, "D3DKMTEscape"));
-        return OpenLuid && CloseAdapter && CreateDevice && DestroyDevice && CreateContextVirtual && DestroyContext && SubmitCommand && Escape;
+        QueryAdapterInfo = reinterpret_cast<PFN_QueryAdapterInfo>(GetProcAddress(gdi, "D3DKMTQueryAdapterInfo"));
+        return OpenLuid && CloseAdapter && CreateDevice && DestroyDevice && CreateContextVirtual && DestroyContext && SubmitCommand &&
+               Escape && QueryAdapterInfo;
     }
 };
 
@@ -157,6 +161,25 @@ int CmdInfo() {
     esc.pPrivateDriverData = &info;
     esc.PrivateDriverDataSize = sizeof(info);
     st = kmt.Escape(&esc);
+
+    D3DKMT_ADAPTER_PERFDATA perf = {};
+    perf.PhysicalAdapterIndex = 0;
+    D3DKMT_QUERYADAPTERINFO qaiPerf = {};
+    qaiPerf.hAdapter = open.hAdapter;
+    qaiPerf.Type = KMTQAITYPE_ADAPTERPERFDATA;
+    qaiPerf.pPrivateDriverData = &perf;
+    qaiPerf.PrivateDriverDataSize = sizeof(perf);
+    const NTSTATUS perfSt = kmt.QueryAdapterInfo(&qaiPerf);
+
+    D3DKMT_ADAPTER_PERFDATACAPS perfCaps = {};
+    perfCaps.PhysicalAdapterIndex = 0;
+    D3DKMT_QUERYADAPTERINFO qaiCaps = {};
+    qaiCaps.hAdapter = open.hAdapter;
+    qaiCaps.Type = KMTQAITYPE_ADAPTERPERFDATA_CAPS;
+    qaiCaps.pPrivateDriverData = &perfCaps;
+    qaiCaps.PrivateDriverDataSize = sizeof(perfCaps);
+    const NTSTATUS capsSt = kmt.QueryAdapterInfo(&qaiCaps);
+
     D3DKMT_CLOSEADAPTER cl = {open.hAdapter};
     kmt.CloseAdapter(&cl);
 
@@ -170,6 +193,20 @@ int CmdInfo() {
     printf("  activeJobs=%u  completedJobs=%llu  totalBusyUs=%llu us  qaiMask=0x%08X_%08X\n", info.ActiveJobs,
            static_cast<unsigned long long>(info.TotalJobsCompleted), static_cast<unsigned long long>(info.TotalBusyUs), info.QaiMaskHigh,
            info.QaiMaskLow);
+    if (perfSt >= 0) {
+        if (perf.Temperature > 0) {
+            printf("  temperature=%lu.%lu C (raw=%lu deci-C)", perf.Temperature / 10UL, perf.Temperature % 10UL, perf.Temperature);
+        } else {
+            printf("  temperature=N/A (raw=0)");
+        }
+        if (capsSt >= 0) {
+            printf("  warn=%lu.%lu C  max=%lu.%lu C", perfCaps.TemperatureWarning / 10UL, perfCaps.TemperatureWarning % 10UL,
+                   perfCaps.TemperatureMax / 10UL, perfCaps.TemperatureMax % 10UL);
+        }
+        printf("\n");
+    } else {
+        fprintf(stderr, "  D3DKMTQueryAdapterInfo(ADAPTERPERFDATA) failed: 0x%08lX\n", perfSt);
+    }
     return 0;
 }
 

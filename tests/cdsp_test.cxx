@@ -941,6 +941,173 @@ void TestEpiNpuCore() {
 }
 
 // =================================================================================================================
+// 6b. EpiNpu TSENS v2.6 pure-integer thermal reader tests
+// =================================================================================================================
+
+class FakeTsensIo {
+public:
+    uint32_t srotCtrl = 0x1u | (0xFFFu << 3);  // enabled + all 12 channels enabled
+    uint32_t tmTrdy = epi::npu::kTsensTrdyReadyBit;
+    std::map<uint32_t, std::vector<uint32_t>> statusSeq;
+    std::map<uint32_t, size_t> statusReads;
+    uint32_t srotReads = 0;
+    uint32_t trdyReads = 0;
+
+    static uint32_t EncodeRaw(int32_t deciC, bool valid = true) {
+        return (static_cast<uint32_t>(deciC) & 0xFFFu) | (valid ? epi::npu::kTsensStatusValidBit : 0u);
+    }
+
+    void SetChannel(uint32_t ch, std::initializer_list<uint32_t> vals) {
+        statusSeq[ch] = vals;
+        statusReads[ch] = 0u;
+    }
+
+    uint32_t ReadSrot(uint32_t offset) {
+        ++srotReads;
+        CHECK(offset == epi::npu::kTsensSrotCtrlOffset);
+        return srotCtrl;
+    }
+
+    uint32_t ReadTm(uint32_t offset) {
+        if (offset == epi::npu::kTsensTmTrdyOffset) {
+            ++trdyReads;
+            return tmTrdy;
+        }
+        CHECK(offset >= epi::npu::kTsensTmStatusOffset);
+        CHECK(((offset - epi::npu::kTsensTmStatusOffset) % 4u) == 0u);
+        const uint32_t ch = (offset - epi::npu::kTsensTmStatusOffset) / 4u;
+        const size_t idx = statusReads[ch]++;
+        auto it = statusSeq.find(ch);
+        if (it == statusSeq.end() || it->second.empty()) return 0u;
+        return it->second[idx < it->second.size() ? idx : (it->second.size() - 1u)];
+    }
+};
+
+void TestEpiNpuTsens() {
+    using namespace epi::npu;
+    const auto& prof = epi::cdsp::kActiveNpuSocProfile;
+
+    // SignExtend12 edge values
+    CHECK(SignExtend12(0x000u) == 0);
+    CHECK(SignExtend12(0x190u) == 400);
+    CHECK(SignExtend12(0x514u) == 1300);
+    CHECK(SignExtend12(0x7FFu) == 2047);
+    CHECK(SignExtend12(0x800u) == -2048);
+    CHECK(SignExtend12(0xFFFu) == -1);
+    CHECK(SignExtend12(0xE70u) == -400);  // -400 == -0x190 -> 0x1000 - 0x190 = 0xE70
+
+    // 1. Dual-channel max: ch3=412 (41.2 C), ch4=438 (43.8 C) -> 438; unmasked channels untouched
+    {
+        FakeTsensIo io;
+        io.SetChannel(0u, {FakeTsensIo::EncodeRaw(900)});
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(412)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(438)});
+        io.SetChannel(5u, {FakeTsensIo::EncodeRaw(950)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 438u);
+        CHECK(io.statusReads[0u] == 0u && io.statusReads[5u] == 0u);
+        CHECK(io.statusReads[3u] == 1u && io.statusReads[4u] == 1u);
+    }
+
+    // Reverse dual-channel max: ch3=515, ch4=490 -> 515
+    {
+        FakeTsensIo io;
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(515)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(490)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 515u);
+    }
+
+    // 2. Single valid channel: ch3 disabled in SROT_CTRL, ch4 valid -> 385
+    {
+        FakeTsensIo io;
+        io.srotCtrl = 0x1u | (1u << (3u + 4u));
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(600)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(385)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 385u);
+        CHECK(io.statusReads[3u] == 0u && io.statusReads[4u] == 1u);
+    }
+
+    // Single valid channel: ch3 returns bus-fault 0xFFFFFFFF, ch4 valid -> 372
+    {
+        FakeTsensIo io;
+        io.SetChannel(3u, {0xFFFFFFFFu});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(372)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 372u);
+    }
+
+    // 3. Retry until bit 21 valid: 2 invalid reads then valid on 3rd try succeeds; never valid after 3 tries skipped
+    {
+        FakeTsensIo io;
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(400, false), FakeTsensIo::EncodeRaw(400, false), FakeTsensIo::EncodeRaw(444, true)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(999, false), FakeTsensIo::EncodeRaw(999, false), FakeTsensIo::EncodeRaw(999, false)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 444u);
+        CHECK(io.statusReads[3u] == 3u && io.statusReads[4u] == 3u);
+    }
+
+    // 4. Disabled ctrl (bit 0 = 0) and all-ones ctrl (0xFFFFFFFF) -> 0 without reading status
+    {
+        FakeTsensIo io;
+        io.srotCtrl = (0xFFFu << 3);  // bit 0 = 0
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(420)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+        CHECK(io.statusReads[3u] == 0u);
+
+        io.srotCtrl = 0xFFFFFFFFu;
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+        CHECK(io.statusReads[3u] == 0u);
+    }
+
+    // 5. TRDY not ready (bit 3 = 0) or all-ones -> 0 without reading status
+    {
+        FakeTsensIo io;
+        io.tmTrdy = 0x7u;
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(420)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+        CHECK(io.statusReads[3u] == 0u);
+
+        io.tmTrdy = 0xFFFFFFFFu;
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+        CHECK(io.statusReads[3u] == 0u);
+    }
+
+    // 6. Negative & zero temperatures clamped to 0; mixed negative + positive returns positive
+    {
+        FakeTsensIo io;
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(-50)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(-120)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(0)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(-10)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(-50)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(25)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 25u);
+    }
+
+    // 7. Out-of-range rejection (< minDeciC or > maxDeciC)
+    {
+        FakeTsensIo io;
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(1301)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(-401)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+
+        // One out-of-range + one at exact upper bound (1300) -> 1300
+        io.SetChannel(3u, {FakeTsensIo::EncodeRaw(1301)});
+        io.SetChannel(4u, {FakeTsensIo::EncodeRaw(1300)});
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 1300u);
+    }
+
+    // 8. Empty mask or zero sensorCount returns 0 immediately without touching MMIO
+    {
+        FakeTsensIo io;
+        CHECK(ReadTsensMaxDeciC(io, prof.tsensSensorCount, 0u, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+        CHECK(ReadTsensMaxDeciC(io, 0u, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC) == 0u);
+        CHECK(io.srotReads == 0u && io.trdyReads == 0u);
+    }
+}
+
+// =================================================================================================================
 // 7. AutoGuard opt-in policy tests (default OFF, opt-in ON for new-SoC bring-up)
 // =================================================================================================================
 
@@ -987,6 +1154,7 @@ int main() {
     TestAppsMem();
     TestSandboxAndAppsServer();
     TestEpiNpuCore();
+    TestEpiNpuTsens();
     TestAutoGuard();
     std::printf("cdsp_test: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;

@@ -115,6 +115,13 @@ void TestNpuSocProfile() {
     CHECK(n.temperatureMax == 1050);
     CHECK(n.temperatureWarning == 950);
 
+    CHECK(n.tsensSrotBase == 0x0C223000ull);
+    CHECK(n.tsensTmBase == 0x0C265000ull);
+    CHECK(n.tsensSensorMask == 0x18u);
+    CHECK(n.tsensSensorCount == 12u);
+    CHECK(n.tsensMinDeciC == -400);
+    CHECK(n.tsensMaxDeciC == 1300);
+
     // Confirm epinpu_core.hxx re-exports active profile nodeCount
     CHECK(epi::npu::kNodes == n.nodeCount);
 }

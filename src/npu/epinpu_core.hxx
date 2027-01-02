@@ -23,6 +23,60 @@ constexpr uint32_t kMaxQueueDepth = 64u;
 constexpr uint32_t kCompletedRingSize = 64u;
 constexpr uint32_t kMaxJobTimeoutMs = 1000u; // Hard cap well below Windows 2s TDR timeout
 
+// Qualcomm TSENS v2.6 strictly read-only register offsets & masks
+constexpr uint32_t kTsensSrotCtrlOffset = 0x04u;   // bit 0: enabled, bits 3..18: per-sensor enable mask
+constexpr uint32_t kTsensTmStatusOffset = 0xA0u;   // + 4*i per sensor: bit 21 valid, bits 0..11 signed deci-C
+constexpr uint32_t kTsensTmTrdyOffset = 0xE4u;     // bit 3: all sensors sampled at least once
+constexpr uint32_t kTsensStatusValidBit = 1u << 21;
+constexpr uint32_t kTsensTrdyReadyBit = 1u << 3;
+constexpr uint32_t kTsensMaxStatusRetries = 3u;
+
+inline constexpr int32_t SignExtend12(uint32_t raw) noexcept {
+    return static_cast<int32_t>(raw & 0xFFFu) - ((raw & 0x800u) != 0u ? 0x1000 : 0);
+}
+
+// Pure-integer TSENS v2.6 reader (strictly read-only, zero floating-point).
+// Io must provide:
+//   uint32_t ReadSrot(uint32_t offset);
+//   uint32_t ReadTm(uint32_t offset);
+// Returns hottest valid positive temperature in deci-Celsius across masked sensors, or 0 if unavailable.
+template <class Io>
+inline uint32_t ReadTsensMaxDeciC(Io& io, uint32_t sensorCount, uint32_t sensorMask, int32_t minDeciC,
+                                  int32_t maxDeciC) noexcept {
+    if (sensorCount == 0u || sensorMask == 0u || minDeciC > maxDeciC) return 0u;
+    if (sensorCount > 16u) sensorCount = 16u;
+
+    const uint32_t ctrl = io.ReadSrot(kTsensSrotCtrlOffset);
+    const uint32_t trdy = io.ReadTm(kTsensTmTrdyOffset);
+    if (ctrl == 0xFFFFFFFFu || trdy == 0xFFFFFFFFu || (ctrl & 1u) == 0u || (trdy & kTsensTrdyReadyBit) == 0u) {
+        return 0u;
+    }
+
+    bool haveValid = false;
+    int32_t hottest = 0;
+    for (uint32_t i = 0u; i < sensorCount; ++i) {
+        if ((sensorMask & (1u << i)) == 0u) continue;
+        if (((ctrl >> (3u + i)) & 1u) == 0u) continue;
+
+        uint32_t raw = 0u;
+        for (uint32_t tries = 0u; tries < kTsensMaxStatusRetries && (raw & kTsensStatusValidBit) == 0u; ++tries) {
+            raw = io.ReadTm(kTsensTmStatusOffset + 4u * i);
+        }
+        if (raw == 0xFFFFFFFFu || (raw & kTsensStatusValidBit) == 0u) continue;
+
+        const int32_t deciC = SignExtend12(raw);
+        if (deciC < minDeciC || deciC > maxDeciC) continue;
+
+        if (!haveValid || deciC > hottest) {
+            hottest = deciC;
+            haveValid = true;
+        }
+    }
+
+    if (!haveValid || hottest <= 0) return 0u;
+    return static_cast<uint32_t>(hottest);
+}
+
 struct JobDesc {
     bool valid = false;
     bool paging = false;

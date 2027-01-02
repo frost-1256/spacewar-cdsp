@@ -113,7 +113,66 @@ struct Adapter {
     volatile LONG QaiMaskLow = 0;
     volatile LONG QaiMaskHigh = 0;
     volatile LONG LastNotifyStatus = 0;
+
+    UCHAR* TsensSrot = nullptr;
+    UCHAR* TsensTm = nullptr;
 };
+
+constexpr SIZE_T kTsensMapBytes = 0x1000u;
+
+struct KernelTsensIo {
+    const UCHAR* srot;
+    const UCHAR* tm;
+
+    uint32_t ReadSrot(uint32_t offset) const noexcept {
+        return static_cast<uint32_t>(
+            READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(const_cast<UCHAR*>(srot + offset))));
+    }
+
+    uint32_t ReadTm(uint32_t offset) const noexcept {
+        return static_cast<uint32_t>(
+            READ_REGISTER_ULONG(reinterpret_cast<volatile ULONG*>(const_cast<UCHAR*>(tm + offset))));
+    }
+};
+
+void UnmapTsens(Adapter* a) {
+    if (!a) return;
+    if (a->TsensTm) {
+        MmUnmapIoSpace(a->TsensTm, kTsensMapBytes);
+        a->TsensTm = nullptr;
+    }
+    if (a->TsensSrot) {
+        MmUnmapIoSpace(a->TsensSrot, kTsensMapBytes);
+        a->TsensSrot = nullptr;
+    }
+}
+
+void MapTsens(Adapter* a) {
+    if (!a) return;
+    UnmapTsens(a);
+    const auto& prof = epi::cdsp::kActiveNpuSocProfile;
+    if (prof.tsensSrotBase == 0ULL || prof.tsensTmBase == 0ULL || prof.tsensSensorMask == 0u || prof.tsensSensorCount == 0u) {
+        return;
+    }
+    PHYSICAL_ADDRESS paSrot = {};
+    paSrot.QuadPart = static_cast<LONGLONG>(prof.tsensSrotBase);
+    PHYSICAL_ADDRESS paTm = {};
+    paTm.QuadPart = static_cast<LONGLONG>(prof.tsensTmBase);
+
+    a->TsensSrot = static_cast<UCHAR*>(MmMapIoSpaceEx(paSrot, kTsensMapBytes, PAGE_READONLY | PAGE_NOCACHE));
+    a->TsensTm = static_cast<UCHAR*>(MmMapIoSpaceEx(paTm, kTsensMapBytes, PAGE_READONLY | PAGE_NOCACHE));
+    if (!a->TsensSrot || !a->TsensTm) {
+        UnmapTsens(a);
+    }
+}
+
+ULONG ReadNpuTemperatureDeciC(const Adapter* a) {
+    if (!a || !a->Started || !a->TsensSrot || !a->TsensTm) return 0u;
+    const auto& prof = epi::cdsp::kActiveNpuSocProfile;
+    KernelTsensIo io{a->TsensSrot, a->TsensTm};
+    return static_cast<ULONG>(epi::npu::ReadTsensMaxDeciC(
+        io, prof.tsensSensorCount, prof.tsensSensorMask, prof.tsensMinDeciC, prof.tsensMaxDeciC));
+}
 
 inline Adapter* AsAdapter(HANDLE h) { return static_cast<Adapter*>(h); }
 
@@ -252,7 +311,10 @@ NTSTATUS APIENTRY NpuAddDevice(_In_ PDEVICE_OBJECT Pdo, _Outptr_ PVOID* Miniport
 
 NTSTATUS APIENTRY NpuRemoveDevice(_In_ PVOID MiniportDeviceContext) {
     Adapter* a = static_cast<Adapter*>(MiniportDeviceContext);
-    if (a) ExFreePoolWithTag(a, kTag);
+    if (a) {
+        UnmapTsens(a);
+        ExFreePoolWithTag(a, kTag);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -283,6 +345,7 @@ NTSTATUS APIENTRY NpuStartDevice(_In_ PVOID MiniportDeviceContext, _In_ PDXGK_ST
         return st;
     }
 
+    MapTsens(a);
     a->Started = TRUE;
     *NumberOfVideoPresentSources = 0;  // ComputeOnly MCDM: zero display views
     *NumberOfChildren = 0;             // ComputeOnly MCDM: zero child monitors
@@ -301,6 +364,7 @@ NTSTATUS APIENTRY NpuStopDevice(_In_ PVOID MiniportDeviceContext) {
         a->WorkerThread = nullptr;
     }
     a->Started = FALSE;
+    UnmapTsens(a);
     return STATUS_SUCCESS;
 }
 
@@ -499,6 +563,7 @@ NTSTATUS APIENTRY NpuQueryAdapterInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXG
         pd->MemoryFrequency = epi::cdsp::kActiveNpuSocProfile.memoryFrequency;
         pd->MaxMemoryFrequency = epi::cdsp::kActiveNpuSocProfile.memoryFrequency;
         pd->MemoryBandwidth = busy ? epi::cdsp::kActiveNpuSocProfile.busyMemoryBandwidth : 0ULL;
+        pd->Temperature = ReadNpuTemperatureDeciC(a);
         return STATUS_SUCCESS;
     }
 
