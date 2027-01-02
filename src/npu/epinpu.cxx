@@ -185,7 +185,7 @@ void WorkerMain(void* ctx) {
         if (job.op == EPINPU_CMD_WAIT_TOKEN && job.token != 0ull) {
             bool alreadyDone = false;
             KeAcquireSpinLock(&a->QueueLock, &irql);
-            alreadyDone = a->Tracker.BeginActiveToken(job.token);
+            alreadyDone = a->Tracker.BeginActiveToken(job.token, job.node);
             if (!alreadyDone) KeClearEvent(&a->TokenEvent);
             KeReleaseSpinLock(&a->QueueLock, irql);
 
@@ -805,9 +805,8 @@ NTSTATUS APIENTRY NpuSubmitCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKAR
 
 NTSTATUS APIENTRY NpuSubmitCommandVirtual(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL* p) {
     if (!p) return STATUS_INVALID_PARAMETER;
-    const VOID* priv = p->Flags.Paging ? nullptr : p->pDmaBufferPrivateData;
-    const UINT privSz = p->Flags.Paging ? 0u : p->DmaBufferPrivateDataSize;
-    return EnqueueSubmission(AsAdapter(hAdapter), p->NodeOrdinal, p->SubmissionFenceId, p->Flags.Paging ? TRUE : FALSE, priv, privSz);
+    return EnqueueSubmission(AsAdapter(hAdapter), p->NodeOrdinal, p->SubmissionFenceId, p->Flags.Paging ? TRUE : FALSE,
+                             p->pDmaBufferPrivateData, p->DmaBufferPrivateDataSize);
 }
 
 NTSTATUS APIENTRY NpuPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPTCOMMAND* p) {
@@ -910,7 +909,44 @@ NTSTATUS APIENTRY NpuResetFromTimeout(_In_ CONST HANDLE hAdapter) {
 
 NTSTATUS APIENTRY NpuRestartFromTimeout(_In_ CONST HANDLE) { return STATUS_SUCCESS; }
 
-NTSTATUS APIENTRY NpuCancelCommand(_In_ CONST HANDLE, _In_ CONST DXGKARG_CANCELCOMMAND*) { return STATUS_NOT_IMPLEMENTED; }
+NTSTATUS APIENTRY NpuCancelCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_CANCELCOMMAND* p) {
+    Adapter* a = AsAdapter(hAdapter);
+    if (!a || !p) return STATUS_INVALID_PARAMETER;
+
+    UINT node = epi::npu::kNodeCompute;
+    if (p->hContext) {
+        const auto* ctx = static_cast<const ContextObj*>(p->hContext);
+        if (ctx->Magic == kCtxMagic && ctx->Node < epi::npu::kNodes) {
+            node = ctx->Node;
+        }
+    }
+
+    UINT64 token = 0ull;
+    if (p->pDmaBufferPrivateData && p->DmaBufferPrivateDataSize >= sizeof(DmaBufPriv)) {
+        const UINT start = p->DmaBufferPrivateDataSubmissionStartOffset;
+        const UINT end = p->DmaBufferPrivateDataSubmissionEndOffset > start
+                             ? p->DmaBufferPrivateDataSubmissionEndOffset
+                             : p->DmaBufferPrivateDataSize;
+        if (start <= p->DmaBufferPrivateDataSize && end <= p->DmaBufferPrivateDataSize &&
+            (end - start) >= sizeof(DmaBufPriv)) {
+            const auto* priv = reinterpret_cast<const DmaBufPriv*>(
+                static_cast<const UCHAR*>(p->pDmaBufferPrivateData) + start);
+            if (priv->Magic == kDmaInfoMagic && priv->Op == EPINPU_CMD_WAIT_TOKEN && priv->Token != 0ull) {
+                token = priv->Token;
+            }
+        }
+    }
+
+    KIRQL irql = PASSIVE_LEVEL;
+    KeAcquireSpinLock(&a->QueueLock, &irql);
+    (void)a->Tracker.CancelCommand(node, token);
+    const bool wakeActive = a->Tracker.IsActiveCompleted();
+    KeReleaseSpinLock(&a->QueueLock, irql);
+
+    if (wakeActive) KeSetEvent(&a->TokenEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&a->WorkEvent, IO_NO_INCREMENT, FALSE);
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS APIENTRY NpuCalibrateGpuClock(_In_ CONST HANDLE, _In_ UINT NodeOrdinal, _In_ UINT,
                                        _Out_ DXGKARG_CALIBRATEGPUCLOCK* p) {

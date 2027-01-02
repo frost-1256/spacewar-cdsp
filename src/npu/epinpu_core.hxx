@@ -59,6 +59,7 @@ public:
         m_head = 0;
         m_tail = 0;
         m_count = 0;
+        m_activeNode = 0;
         m_activeToken = 0;
         m_activeCompleted = false;
         m_earlyHead = 0;
@@ -95,7 +96,8 @@ public:
     }
 
     // Marks the currently running token; returns true immediately if already completed early.
-    bool BeginActiveToken(uint64_t token) {
+    bool BeginActiveToken(uint64_t token, uint32_t node = kNodeCompute) {
+        m_activeNode = node;
         m_activeToken = token;
         m_activeCompleted = false;
         if (!token) return true;
@@ -110,8 +112,34 @@ public:
     }
 
     void EndActiveToken() {
+        m_activeNode = 0;
         m_activeToken = 0;
         m_activeCompleted = false;
+    }
+
+    // Cancels matching pending/active wait-token commands on `node` without dropping fences.
+    // Every already-submitted fence still completes cleanly once via the worker thread.
+    uint32_t CancelCommand(uint32_t node, uint64_t token) {
+        if (node >= kNodes) return 0u;
+        uint32_t affected = 0u;
+        if (m_activeToken != 0ull && m_activeNode == node && (token == 0ull || m_activeToken == token)) {
+            m_activeCompleted = true;
+            ++affected;
+        }
+        for (uint32_t i = 0; i < m_count; ++i) {
+            const uint32_t idx = (m_head + i) % kMaxQueueDepth;
+            if (m_queue[idx].valid && m_queue[idx].node == node && m_queue[idx].op == EPINPU_CMD_WAIT_TOKEN &&
+                (token == 0ull || m_queue[idx].token == token)) {
+                m_queue[idx].op = EPINPU_CMD_NOP;
+                m_queue[idx].token = 0ull;
+                ++affected;
+            }
+        }
+        if (token != 0ull && affected == 0u) {
+            m_earlyTokens[m_earlyHead] = token;
+            m_earlyHead = (m_earlyHead + 1u) % kCompletedRingSize;
+        }
+        return affected;
     }
 
     bool IsActiveCompleted() const { return m_activeCompleted; }
@@ -172,6 +200,7 @@ private:
     uint32_t m_head = 0;
     uint32_t m_tail = 0;
     uint32_t m_count = 0;
+    uint32_t m_activeNode = 0;
     uint64_t m_activeToken = 0;
     bool m_activeCompleted = false;
     uint64_t m_earlyTokens[kCompletedRingSize] = {};

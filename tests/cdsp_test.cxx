@@ -911,6 +911,33 @@ void TestEpiNpuCore() {
     CHECK(!jt.TakePreempt(kNodeCompute, pf));
     CHECK(jt.Dequeue(out) && out.node == kNodeCopy && out.fence == 21u);
     CHECK(!jt.Dequeue(out));
+
+    // CancelCommand: wakes active wait on matching node/token, converts queued waits to NOP without dropping fences
+    JobDesc c1 = {}, c2 = {}, c3 = {};
+    c1.node = kNodeCompute; c1.fence = 30u; c1.op = EPINPU_CMD_WAIT_TOKEN; c1.token = 701ull;
+    c2.node = kNodeCompute; c2.fence = 31u; c2.op = EPINPU_CMD_WAIT_TOKEN; c2.token = 702ull;
+    c3.node = kNodeCopy;    c3.fence = 40u; c3.op = EPINPU_CMD_WAIT_TOKEN; c3.token = 702ull;
+    CHECK(jt.Enqueue(c1));
+    CHECK(jt.Enqueue(c2));
+    CHECK(jt.Enqueue(c3));
+    CHECK(jt.Dequeue(out) && out.fence == 30u);
+    CHECK(!jt.BeginActiveToken(out.token, out.node));
+    // Cancel on wrong node must not affect compute active job
+    CHECK(jt.CancelCommand(kNodeCopy, 701ull) == 0u);
+    CHECK(!jt.IsActiveCompleted());
+    // Cancel active compute token 701
+    CHECK(jt.CancelCommand(kNodeCompute, 701ull) == 1u);
+    CHECK(jt.IsActiveCompleted());
+    jt.EndActiveToken();
+    // Cancel queued compute token 702 -> converted to NOP, fence preserved; copy node 702 untouched
+    CHECK(jt.CancelCommand(kNodeCompute, 702ull) == 1u);
+    CHECK(jt.Dequeue(out) && out.node == kNodeCompute && out.fence == 31u && out.op == EPINPU_CMD_NOP && out.token == 0ull);
+    CHECK(jt.Dequeue(out) && out.node == kNodeCopy && out.fence == 40u && out.op == EPINPU_CMD_WAIT_TOKEN && out.token == 702ull);
+    // Generic cancel (token == 0) on node wakes active job on that node
+    CHECK(!jt.BeginActiveToken(888ull, kNodeCompute));
+    CHECK(jt.CancelCommand(kNodeCompute, 0ull) == 1u);
+    CHECK(jt.IsActiveCompleted());
+    jt.EndActiveToken();
 }
 
 // =================================================================================================================
